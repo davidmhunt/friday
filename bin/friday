@@ -44,9 +44,14 @@
                                     check preconditions, pick a node (refusals have their own exit codes)
   friday dispatch --goal <g> --resume [--unblock ID]...
                                     resume the goal's session; --unblock ID (repeatable) unblocks that directive first
-  friday install [--bin-dir DIR]    install Python 3.12 with uv, record it, and write the DIR/friday shim
-                                    (default ~/.local/bin) that runs this checkout's bin/friday on it
-  friday uninstall [--bin-dir DIR]  remove that shim (or old link) when it belongs to a friday checkout, and the record
+  friday install [--bin-dir DIR] [--claude] [--antigravity] [--no-plugin]
+                                    install Python 3.12 with uv, record it, write the DIR/friday shim (default ~/.local/bin),
+                                    and install/update plugins for detected clients (or only --claude / --antigravity; --no-plugin skips plugins)
+  friday uninstall [--bin-dir DIR] [--claude] [--antigravity] [--no-plugin]
+                                    remove that shim (or old link) when it belongs to a friday checkout, the record,
+                                    and plugins for detected (or selected) clients
+  friday hook <event>               run friday's hook handler (pretool, posttool, stop, notification, waiting-clear, session-end)
+  friday path [<relpath>]           print the resolved friday plugin checkout root (or a path inside it)
   friday dash [--bind ADDR]... [--no-self]
                                     serve the status API on 127.0.0.1 and this node's tailnet IP (port: [dash] port);
                                     --no-self: do not collect the master's own snapshot (it pushes it)
@@ -63,6 +68,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -2304,10 +2310,146 @@ def _uv_python() -> str | None:
     return py
 
 
+HOOK_EVENTS = ("pretool", "posttool", "stop", "notification", "waiting-clear", "session-end")
+
+
+def cmd_hook(a) -> int:
+    hook_py = Path(__file__).resolve().parent.parent / "hooks" / "friday_hook.py"
+    if not hook_py.is_file():
+        print(f"friday: hook script not found at {hook_py}", file=sys.stderr)
+        return 1
+    return subprocess.run([sys.executable, str(hook_py), a.event]).returncode
+
+
+def cmd_path(a) -> int:
+    root = Path(__file__).resolve().parent.parent
+    if not a.relpath:
+        print(root)
+        return 0
+    target = (root / a.relpath).resolve()
+    try:
+        target.relative_to(root)
+    except ValueError:
+        print(f"friday: path escapes plugin root: {a.relpath}", file=sys.stderr)
+        return 1
+    if not target.exists():
+        print(f"friday: {a.relpath} not found in {root}", file=sys.stderr)
+        return 1
+    print(target)
+    return 0
+
+
+def _resolve_plugin_targets(a) -> tuple[bool, bool] | None:
+    if a.no_plugin and (a.claude or a.antigravity):
+        print("friday: --no-plugin cannot be combined with --claude or --antigravity", file=sys.stderr)
+        return None
+    if a.no_plugin:
+        return False, False
+    if a.claude or a.antigravity:
+        return bool(a.claude), bool(a.antigravity)
+    return shutil.which("claude") is not None, shutil.which("agy") is not None
+
+
+def _stage_antigravity_plugin(checkout: Path, dest: Path) -> Path:
+    """Create a self-contained plugin directory merging antigravity/ and shared skills/ (no external symlinks)."""
+    shutil.copytree(checkout / "antigravity", dest)
+    skills_src = checkout / "skills"
+    skills_dst = dest / "skills"
+    skills_dst.mkdir(parents=True, exist_ok=True)
+    if skills_src.is_dir():
+        for sk in sorted(skills_src.iterdir()):
+            if sk.is_dir() and not (skills_dst / sk.name).exists():
+                shutil.copytree(sk, skills_dst / sk.name)
+    return dest
+
+
+def _install_claude_plugin(checkout: Path) -> int:
+    claude = shutil.which("claude")
+    if not claude:
+        print("friday: claude is not on PATH; install Claude Code or omit --claude", file=sys.stderr)
+        return 1
+    r = subprocess.run([claude, "plugin", "marketplace", "add", str(checkout)], capture_output=True, text=True)
+    if r.returncode != 0:
+        r2 = subprocess.run([claude, "plugin", "marketplace", "update", "friday"], capture_output=True, text=True)
+        if r2.returncode != 0:
+            msg = (r2.stderr or r2.stdout or r.stderr or r.stdout).strip()
+            print(f"friday: `claude plugin marketplace` failed: {msg}", file=sys.stderr)
+            return 1
+    r = subprocess.run([claude, "plugin", "install", "friday@friday"], capture_output=True, text=True)
+    if r.returncode != 0:
+        r2 = subprocess.run([claude, "plugin", "update", "friday@friday"], capture_output=True, text=True)
+        if r2.returncode != 0:
+            msg = (r2.stderr or r2.stdout or r.stderr or r.stdout).strip()
+            print(f"friday: `claude plugin install friday@friday` failed: {msg}", file=sys.stderr)
+            return 1
+    print("friday: installed Claude Code plugin (friday@friday)")
+    return 0
+
+
+def _install_antigravity_plugin(checkout: Path) -> int:
+    agy = shutil.which("agy")
+    if not agy:
+        print("friday: agy is not on PATH; install Antigravity or omit --antigravity", file=sys.stderr)
+        return 1
+    if not (checkout / "antigravity" / "plugin.json").is_file():
+        print(f"friday: {checkout / 'antigravity' / 'plugin.json'} not found", file=sys.stderr)
+        return 1
+    with tempfile.TemporaryDirectory(prefix="friday-agy-plugin-") as td:
+        staged = _stage_antigravity_plugin(checkout, Path(td) / "friday")
+        r = subprocess.run([agy, "plugin", "install", str(staged)], capture_output=True, text=True)
+    if r.returncode != 0:
+        msg = (r.stderr or r.stdout).strip()
+        print(f"friday: `agy plugin install` failed: {msg}", file=sys.stderr)
+        return 1
+    print("friday: installed Antigravity plugin (friday)")
+    return 0
+
+
+def _uninstall_claude_plugin(explicit: bool) -> int:
+    claude = shutil.which("claude")
+    if not claude:
+        if explicit:
+            print("friday: claude is not on PATH", file=sys.stderr)
+            return 1
+        return 0
+    r = subprocess.run([claude, "plugin", "uninstall", "friday@friday"], capture_output=True, text=True)
+    if r.returncode == 0:
+        print("friday: uninstalled Claude Code plugin (friday@friday)")
+        return 0
+    msg = (r.stderr or r.stdout).strip()
+    if explicit and "not installed" not in msg.lower():
+        print(f"friday: `claude plugin uninstall friday@friday` failed: {msg}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _uninstall_antigravity_plugin(explicit: bool) -> int:
+    agy = shutil.which("agy")
+    if not agy:
+        if explicit:
+            print("friday: agy is not on PATH", file=sys.stderr)
+            return 1
+        return 0
+    r = subprocess.run([agy, "plugin", "uninstall", "friday"], capture_output=True, text=True)
+    if r.returncode == 0:
+        print("friday: uninstalled Antigravity plugin (friday)")
+        return 0
+    msg = (r.stderr or r.stdout).strip()
+    if explicit and "not installed" not in msg.lower():
+        print(f"friday: `agy plugin uninstall friday` failed: {msg}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_install(a) -> int:
+    targets = _resolve_plugin_targets(a)
+    if targets is None:
+        return 1
+    want_claude, want_agy = targets
     d = _bin_dir(a)
     link = d / "friday"
     me = Path(__file__).resolve()
+    checkout = me.parent.parent
     if link.is_symlink():
         if not _is_friday_link(link):
             print(f"friday: {link} is a link to {os.readlink(link)}, which is not friday; not touching it",
@@ -2335,14 +2477,37 @@ def cmd_install(a) -> int:
         print(f"{d} is on PATH")
     else:
         print(f"{d} is not on PATH; add this line to ~/.profile:\n  export PATH=\"{d}:$PATH\"")
+    if want_claude:
+        rc = _install_claude_plugin(checkout)
+        if rc != 0:
+            return rc
+    if want_agy:
+        rc = _install_antigravity_plugin(checkout)
+        if rc != 0:
+            return rc
     return 0
 
 
 def cmd_uninstall(a) -> int:
+    targets = _resolve_plugin_targets(a)
+    if targets is None:
+        return 1
+    want_claude, want_agy = targets
     root = fc.repo_root(Path.cwd())
     if root is not None and fc.uninstall_commit_hook(root):
         print(f"friday: removed the commit-msg guard from {fc.hooks_dir(root)}")
-    return _uninstall_link(a)
+    rc = _uninstall_link(a)
+    if rc != 0:
+        return rc
+    if want_claude:
+        rc = _uninstall_claude_plugin(explicit=bool(a.claude))
+        if rc != 0:
+            return rc
+    if want_agy:
+        rc = _uninstall_antigravity_plugin(explicit=bool(a.antigravity))
+        if rc != 0:
+            return rc
+    return 0
 
 
 def _uninstall_link(a) -> int:
@@ -2441,7 +2606,11 @@ def main() -> int:
     s = sub.add_parser("dispatch"); s.add_argument("--goal", required=True); s.add_argument("--node"); s.add_argument("--report-to"); s.add_argument("--dry-run", action="store_true"); s.add_argument("--resume", action="store_true"); s.add_argument("--unblock", action="append", metavar="ID"); s.set_defaults(f=cmd_dispatch)
     s = sub.add_parser("session-end"); s.add_argument("--goal", required=True); s.set_defaults(f=cmd_session_end)
     for nm, fn in (("install", cmd_install), ("uninstall", cmd_uninstall)):
-        s = sub.add_parser(nm); s.add_argument("--bin-dir", metavar="DIR"); s.set_defaults(f=fn)
+        s = sub.add_parser(nm); s.add_argument("--bin-dir", metavar="DIR")
+        s.add_argument("--claude", action="store_true"); s.add_argument("--antigravity", action="store_true")
+        s.add_argument("--no-plugin", action="store_true"); s.set_defaults(f=fn)
+    s = sub.add_parser("hook"); s.add_argument("event", choices=HOOK_EVENTS); s.set_defaults(f=cmd_hook)
+    s = sub.add_parser("path"); s.add_argument("relpath", nargs="?"); s.set_defaults(f=cmd_path)
     s = sub.add_parser("dash"); s.add_argument("action", nargs="?", choices=["up", "down"]); s.add_argument("--bind", action="append", metavar="ADDR"); s.add_argument("--no-self", action="store_true"); s.set_defaults(f=cmd_dash)
     a = p.parse_args()
     return a.f(a)

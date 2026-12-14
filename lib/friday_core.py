@@ -37,6 +37,7 @@ FRIDAY_ALLOW = [
     f"Bash(friday {c})"
     for c in ("status", "status *", "new *", "check *", "parse *", "start *",
               "verify", "verify *", "finish *", "commits *", "result *", "land *", "init", "session-end", "session-end *",
+              "path", "path *",
               "nodes", "nodes --check", "nodes --waiting", "nodes --clean * --dry-run", "dispatch --goal * --dry-run")
 ]
 

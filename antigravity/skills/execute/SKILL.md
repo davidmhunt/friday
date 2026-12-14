@@ -1,0 +1,20 @@
+---
+name: execute
+description: User-invoked. Execute one approved friday directive on the goal model (prepare, implement, verify, independent review, land).
+argument-hint: "<directive-id>"
+disable-model-invocation: true
+---
+
+# /friday:execute
+
+Execute one approved friday directive end-to-end using friday's Python workflow (`workflows/execute.py`).
+
+1. Check that `<directive-id>` was provided and matches `^[a-z0-9][a-z0-9_-]*-\d{2,}$`. If it is
+   missing or invalid, ask the user for a valid directive id and stop.
+2. Run `friday path workflows/execute.py` to get the absolute path to the workflow script.
+   (If `friday` is not on PATH, tell the user to run friday install and stop.)
+3. Call `run_workflow` with `ScriptPath` set to that path and `Args` set to `{"id": "<directive-id>"}`.
+4. Do **not** run `friday start`, implement steps, run `Verify`, or call `friday finish`/`friday land`
+   manually outside `run_workflow`.
+5. Relay the workflow's final outcome verbatim (PR URL, pushed branch, `awaiting review` +
+   `friday accept <id>`, or `blocked` reason).
