@@ -1,5 +1,5 @@
 # antigravity-support: Claude Code and Antigravity work side by side in friday
-Status: running
+Status: done
 Base: main
 Land: pr
 
@@ -16,3 +16,4 @@ The user approved this goal and single directive on 2026-12-13.
 1. agy-01: Add native Antigravity plugin packaging, shared hooks/leases, Python execute workflow, fleet interop, symmetric install/uninstall, and unified docs
 
 ## Log
+- 2026-12-14: Landed: 1 directive(s) reverified on friday/antigravity-support; PR into main.
