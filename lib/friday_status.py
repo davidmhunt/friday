@@ -53,6 +53,7 @@ SCHEMA = {
     "host": str,
     "time": NUM,
     "push_mode": str,
+    "client": str,
     "health": {
         "uptime_s": NUM_OR_NULL,
         "load": ([NUM], _N),
@@ -100,7 +101,7 @@ SCHEMA = {
 
 
 # Keys a snapshot may leave out: a goal's pr / pr_url are absent when gh is unavailable.
-OPTIONAL_KEYS = {"pr", "pr_url", "push_mode", "plan", "forge"}
+OPTIONAL_KEYS = {"pr", "pr_url", "push_mode", "plan", "forge", "client"}
 
 
 def _check(val, spec, path: str, out: list[str]) -> None:
@@ -169,7 +170,9 @@ WAIT_PATTERNS: list[tuple[str, re.Pattern]] = [
     ("workflow", re.compile(r"\brun a dynamic workflow\?", re.I)),
     ("permission", re.compile(r"\bdo you want to (proceed|make this edit|create|allow|run|"
                               r"overwrite|delete|fetch|use)\b"
-                              r"|\ballow (this|once|always)\b.*\?", re.I)),
+                              r"|\ballow (this|once|always)\b.*\?"
+                              r"|\bapprove (this )?(command|action|tool)\b"
+                              r"|\bwaiting for (user )?approval\b", re.I)),
     ("confirm", re.compile(r"\benter to confirm\b|\bpress enter to continue\b", re.I)),
 ]
 WAIT_WINDOW = 10
@@ -637,6 +640,8 @@ def collect(cwd=None, proc_root: str | Path | None = None, registry_path=None, n
     reg_node = registry_node(registry_path, node_name, errors)
     snap = empty_snapshot(node_name or (reg_node.name if reg_node else host), host,
                           time.time() if now is None else now)
+    if reg_node is not None and getattr(reg_node, "client", None):
+        snap["client"] = reg_node.client
     snap["errors"] = errors
     paths = find_repos(cwd, registry_path, node_name, errors, node=reg_node)
     snap["health"] = collect_health(proc_root, os.environ.get("FRIDAY_DISK_PATH") or (paths[0] if paths else cwd), errors)

@@ -1163,12 +1163,15 @@ print("FRIDAY_PROBE reads_outside=" + ("blocked:" + ",".join(blocked) if blocked
 """
 
 
-_PREREQ_SH = "\n".join([
+_PREREQ_COMMON_SH = "\n".join([
     'PATH="$HOME/.local/bin:$PATH"',
     'command -v uv >/dev/null 2>&1 && echo "FRIDAY_PROBE uv=ok" || echo "FRIDAY_PROBE uv=missing"',
     'if ! command -v gh >/dev/null 2>&1; then echo "FRIDAY_PROBE gh=missing"',
     'elif gh auth status >/dev/null 2>&1; then echo "FRIDAY_PROBE gh=ok"',
     'else echo "FRIDAY_PROBE gh=nologin"; fi',
+])
+
+_PREREQ_CLAUDE_AUTH_SH = "\n".join([
     'a=$(claude auth status 2>/dev/null)',
     'case "$a" in',
     '  *\'"loggedIn": true\'*|*\'"loggedIn":true\'*) echo "FRIDAY_PROBE claude_auth=ok";;',
@@ -1176,6 +1179,20 @@ _PREREQ_SH = "\n".join([
     '  *) echo "FRIDAY_PROBE claude_auth=unknown";;',
     'esac',
 ])
+
+_PREREQ_AGY_AUTH_SH = "\n".join([
+    'if ! command -v agy >/dev/null 2>&1; then echo "FRIDAY_PROBE agy_auth=unknown"',
+    'elif agy login --status >/dev/null 2>&1; then echo "FRIDAY_PROBE agy_auth=ok"',
+    'else echo "FRIDAY_PROBE agy_auth=no"; fi',
+])
+
+_PREREQ_SH = _PREREQ_COMMON_SH + "\n" + _PREREQ_CLAUDE_AUTH_SH
+
+
+def _prereq_sh(node) -> str:
+    if getattr(node, "client", "claude") == "agy":
+        return _PREREQ_COMMON_SH + "\n" + _PREREQ_AGY_AUTH_SH
+    return _PREREQ_SH
 
 
 _PYVER_SH = "\n".join([
@@ -1215,12 +1232,20 @@ def prereq_fixes(node, got) -> list:
         fixes.append(f"fix: install gh on {node.name}, then run `gh auth login` on {node.name}")
     elif gh != "ok":
         fixes.append(f"fix: run `gh auth login` on {node.name} (push credentials for `friday land`)")
-    ca = got.get("claude_auth", "unknown")
-    if ca == "no":
-        fixes.append(f"fix: run `claude` and `/login` on {node.name} (claude is not signed in)")
-    elif ca != "ok":
-        fixes.append(f"warning: could not tell whether claude is signed in on {node.name}; "
-                     f"if not, run `claude` and `/login` on {node.name}")
+    if getattr(node, "client", "claude") == "agy":
+        aa = got.get("agy_auth", "unknown")
+        if aa == "no":
+            fixes.append(f"fix: run `agy login` on {node.name} (agy is not signed in)")
+        elif aa != "ok":
+            fixes.append(f"warning: could not tell whether agy is signed in on {node.name}; "
+                         f"if not, run `agy login` on {node.name}")
+    else:
+        ca = got.get("claude_auth", "unknown")
+        if ca == "no":
+            fixes.append(f"fix: run `claude` and `/login` on {node.name} (claude is not signed in)")
+        elif ca != "ok":
+            fixes.append(f"warning: could not tell whether claude is signed in on {node.name}; "
+                         f"if not, run `claude` and `/login` on {node.name}")
     return fixes
 
 
@@ -1235,12 +1260,24 @@ _PUSH_PROBE_SH = "\n".join([
 
 def probe_script(node, prereqs=False) -> str:
     if node.role == "target":
-        return "echo FRIDAY_PROBE reach=ok\n" + (_PREREQ_SH + "\n" if prereqs else "")
+        return "echo FRIDAY_PROBE reach=ok\n" + (_prereq_sh(node) + "\n" if prereqs else "")
     repos, plug = _remote_path(node.repos), _remote_path(node.plugin_dir)
     py = f"{plug}/bin/friday-python"
+    is_agy = getattr(node, "client", "claude") == "agy"
+    client_ver = ('v=$(agy --version 2>/dev/null | head -n1); echo "FRIDAY_PROBE agy=${v:-missing}"'
+                  if is_agy else
+                  'v=$(claude --version 2>/dev/null | head -n1); echo "FRIDAY_PROBE claude=${v:-missing}"')
+    claude_probes = [] if is_agy else [
+        f"if [ -x {py} ]; then",
+        f'  t=$(FRIDAY_P={repos} {py} -c {shlex.quote(_TRUST_PY)} 2>/dev/null); echo "FRIDAY_PROBE trust=${{t:-unknown}}"',
+        'else echo "FRIDAY_PROBE trust=unknown"; fi',
+        f"if [ -x {py} ]; then {py} -c {shlex.quote(_SETTINGS_PY)} 2>/dev/null; fi",
+        f"if [ -x {py} ]; then {py} -c {shlex.quote(_READS_PY)} 2>/dev/null; fi",
+    ]
+    plugin_probe = [] if is_agy else [ff.plugin_install_lines(node)]
     return "\n".join([
         "echo FRIDAY_PROBE reach=ok",
-        'v=$(claude --version 2>/dev/null | head -n1); echo "FRIDAY_PROBE claude=${v:-missing}"',
+        client_ver,
         'for t in tmux git; do command -v $t >/dev/null 2>&1 && echo "FRIDAY_PROBE $t=ok" || echo "FRIDAY_PROBE $t=missing"; done',
         "n=$(tmux list-sessions -F '#{session_name}' 2>/dev/null | grep -c '^friday-'); "
         'echo "FRIDAY_PROBE sessions=${n:-0}"',
@@ -1253,14 +1290,10 @@ def probe_script(node, prereqs=False) -> str:
         f'  if [ "$(readlink -f "$t")" = "$(readlink -f {plug}/bin/friday)" ]; then echo "FRIDAY_PROBE friday=ok"',
         '  else echo "FRIDAY_PROBE friday=$t"; fi',
         'else echo "FRIDAY_PROBE friday=$(readlink -f "$f")"; fi',
-        f"if [ -x {py} ]; then",
-        f'  t=$(FRIDAY_P={repos} {py} -c {shlex.quote(_TRUST_PY)} 2>/dev/null); echo "FRIDAY_PROBE trust=${{t:-unknown}}"',
-        'else echo "FRIDAY_PROBE trust=unknown"; fi',
-        f"if [ -x {py} ]; then {py} -c {shlex.quote(_SETTINGS_PY)} 2>/dev/null; fi",
-        f"if [ -x {py} ]; then {py} -c {shlex.quote(_READS_PY)} 2>/dev/null; fi",
+        *claude_probes,
         _PYVER_SH,
-        _PREREQ_SH,
-        ff.plugin_install_lines(node),
+        _prereq_sh(node),
+        *plugin_probe,
     ] + ([_PUSH_PROBE_SH] if node.push == "container" else [])) + "\n"
 
 
@@ -1280,9 +1313,15 @@ def check_node(node, prereqs=False) -> tuple:
     if node.role == "target":
         return "reachable", (prereq_fixes(node, got) if prereqs else [])
     fixes = []
-    cl = got.get("claude", "missing")
-    if cl == "missing":
-        fixes.append(f"fix: install Claude Code on {node.name} (claude not on PATH or ~/.local/bin)")
+    is_agy = getattr(node, "client", "claude") == "agy"
+    if is_agy:
+        ag = got.get("agy", "missing")
+        if ag == "missing":
+            fixes.append(f"fix: install Antigravity on {node.name} (agy not on PATH or ~/.local/bin)")
+    else:
+        cl = got.get("claude", "missing")
+        if cl == "missing":
+            fixes.append(f"fix: install Claude Code on {node.name} (claude not on PATH or ~/.local/bin)")
     for t in ("tmux", "git"):
         if got.get(t) != "ok":
             fixes.append(f"fix: install {t} on {node.name}")
@@ -1293,29 +1332,31 @@ def check_node(node, prereqs=False) -> tuple:
         fixes.append(f"friday on PATH: missing; fix: `friday nodes --setup {node.name}`")
     elif fr != "ok":
         fixes.append(f"friday on PATH: points at {fr}; fix: `friday nodes --setup {node.name}`")
-    trust = got.get("trust")
-    if trust == "unknown":
-        fixes.append(f"fix: trust in ~/.claude.json cannot be read on {node.name} (no friday Python); "
-                     f"run `friday install` there (it installs friday's private Python 3.12)")
-    elif trust != "ok":
-        fixes.append(f"fix: run `claude` once in {node.repos} on {node.name} and accept the trust prompt")
+    if not is_agy:
+        trust = got.get("trust")
+        if trust == "unknown":
+            fixes.append(f"fix: trust in ~/.claude.json cannot be read on {node.name} (no friday Python); "
+                         f"run `friday install` there (it installs friday's private Python 3.12)")
+        elif trust != "ok":
+            fixes.append(f"fix: run `claude` once in {node.repos} on {node.name} and accept the trust prompt")
     fixes += prereq_fixes(node, got)
     fixes += python_fixes(node, got)
-    for key, label in (("workflow", "workflow prompt"), ("auto", "auto-mode prompt")):
-        if got.get(key) != "ok":
-            fixes.append(f"{label}: run `friday nodes --setup {node.name}`")
-    reads = got.get("reads_outside", "unknown")
-    if reads.startswith("blocked"):
-        fixes.append(f"warning: {node.name} blocks reads outside the working directories "
-                     f"(permissions.{reads.split(':', 1)[-1].replace(',', ', permissions.')}), so a session that reads another repo will "
-                     f"prompt; have the directive copy what it needs into the goal branch, or allow the read on the node "
-                     f"(docs/fleet.md, Directives that need another repo)")
-    inst = got.get("install", "unknown")
-    if inst == "other":
-        fixes.append(f"warning: friday is installed from {got.get('install_dir', '?')}, not plugin_dir "
-                     f"{node.plugin_dir}, on {node.name}: two copies exist; dispatch keeps --plugin-dir")
-    elif inst == "disabled":
-        fixes.append(f"warning: friday is installed but disabled on {node.name}; dispatch keeps --plugin-dir")
+    if not is_agy:
+        for key, label in (("workflow", "workflow prompt"), ("auto", "auto-mode prompt")):
+            if got.get(key) != "ok":
+                fixes.append(f"{label}: run `friday nodes --setup {node.name}`")
+        reads = got.get("reads_outside", "unknown")
+        if reads.startswith("blocked"):
+            fixes.append(f"warning: {node.name} blocks reads outside the working directories "
+                         f"(permissions.{reads.split(':', 1)[-1].replace(',', ', permissions.')}), so a session that reads another repo will "
+                         f"prompt; have the directive copy what it needs into the goal branch, or allow the read on the node "
+                         f"(docs/fleet.md, Directives that need another repo)")
+        inst = got.get("install", "unknown")
+        if inst == "other":
+            fixes.append(f"warning: friday is installed from {got.get('install_dir', '?')}, not plugin_dir "
+                         f"{node.plugin_dir}, on {node.name}: two copies exist; dispatch keeps --plugin-dir")
+        elif inst == "disabled":
+            fixes.append(f"warning: friday is installed but disabled on {node.name}; dispatch keeps --plugin-dir")
     if node.push == "container":
         pc = got.get("push_container", "unknown")
         if pc == "nodocker":
@@ -1324,10 +1365,17 @@ def check_node(node, prereqs=False) -> tuple:
             fixes.append(f"fix: the friday-push container is not running on {node.name}; "
                          f"run `friday nodes --setup {node.name}`")
     push_txt = "push container " + got.get("push_container", "?") if node.push == "container" else "push timer"
-    summary = (f"reachable, claude {cl}, tmux {got.get('tmux', '?')}, git {got.get('git', '?')}, "
-               f"{got.get('sessions', '?')} friday-* sessions, plugin_dir {got.get('plugin', '?')}, friday on PATH: {fr if fr in ('ok', 'missing') else 'points at ' + fr}, trust {trust or '?'}, "
-               f"outside-reads {'prompts' if reads.startswith('blocked') else reads}, plugin install {inst}, "
-               f"python {got.get('pyver', got.get('python', '?'))}, {push_txt}, uv {got.get('uv', '?')}, gh {got.get('gh', '?')}, claude auth {got.get('claude_auth', '?')}")
+    if is_agy:
+        summary = (f"reachable, agy {ag}, tmux {got.get('tmux', '?')}, git {got.get('git', '?')}, "
+                   f"{got.get('sessions', '?')} friday-* sessions, plugin_dir {got.get('plugin', '?')}, "
+                   f"friday on PATH: {fr if fr in ('ok', 'missing') else 'points at ' + fr}, "
+                   f"python {got.get('pyver', got.get('python', '?'))}, {push_txt}, "
+                   f"uv {got.get('uv', '?')}, gh {got.get('gh', '?')}, agy auth {got.get('agy_auth', '?')}")
+    else:
+        summary = (f"reachable, claude {cl}, tmux {got.get('tmux', '?')}, git {got.get('git', '?')}, "
+                   f"{got.get('sessions', '?')} friday-* sessions, plugin_dir {got.get('plugin', '?')}, friday on PATH: {fr if fr in ('ok', 'missing') else 'points at ' + fr}, trust {trust or '?'}, "
+                   f"outside-reads {'prompts' if reads.startswith('blocked') else reads}, plugin install {inst}, "
+                   f"python {got.get('pyver', got.get('python', '?'))}, {push_txt}, uv {got.get('uv', '?')}, gh {got.get('gh', '?')}, claude auth {got.get('claude_auth', '?')}")
     return summary, fixes
 
 
@@ -1580,8 +1628,9 @@ def setup_push(n) -> int:
 def setup_install(n) -> int:
     """Run `<plugin_dir>/bin/friday install` on the node so `friday` is on its PATH."""
     # install runs the private `uv python install 3.12` itself; ~/.local/bin (where uv lives) is not on a non-interactive PATH
+    flag = " --antigravity" if getattr(n, "client", "claude") == "agy" else ""
     script = (f'PATH="$HOME/.local/bin:$PATH"\n'
-              f"{_node_py(n)} {ff.remote_path(n.plugin_dir.rstrip('/') + '/bin/friday')} install\n")
+              f"{_node_py(n)} {ff.remote_path(n.plugin_dir.rstrip('/') + '/bin/friday')} install{flag}\n")
     argv, stdin = ff.ssh_cmd(n, script)
     try:
         r = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=60)
@@ -1599,9 +1648,14 @@ def setup_install(n) -> int:
 
 def prerequisite_lines(node, got) -> list:
     """One line per worker prerequisite the probe covers: `name: ok`, or `name: missing` plus its fix."""
-    ca = got.get("claude_auth", "unknown")
+    if getattr(node, "client", "claude") == "agy":
+        aa = got.get("agy_auth", "unknown")
+        auth_item = ("agy signed in", aa == "ok", "unknown" if aa == "unknown" else "missing")
+    else:
+        ca = got.get("claude_auth", "unknown")
+        auth_item = ("claude signed in", ca == "ok", "unknown" if ca == "unknown" else "missing")
     items = [("uv", got.get("uv") == "ok", "missing"), ("gh auth", got.get("gh") == "ok", "missing"),
-             ("claude signed in", ca == "ok", "unknown" if ca == "unknown" else "missing")]
+             auth_item]
     fixes = iter(prereq_fixes(node, got))  # one fix per failing item, in the same order
     lines = []
     for label, ok, state in items:
@@ -1615,7 +1669,7 @@ def prerequisite_lines(node, got) -> list:
 
 def print_prerequisites(n) -> None:
     """Probe the node and print `prerequisites:` with one line each. Person-only items are reported, never done."""
-    script = "echo FRIDAY_PROBE reach=ok\n" + _PREREQ_SH + "\n"
+    script = "echo FRIDAY_PROBE reach=ok\n" + _prereq_sh(n) + "\n"
     argv, stdin = ff.ssh_cmd(n, script)
     try:
         r = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=60)
@@ -1646,11 +1700,13 @@ def cmd_nodes_setup(a, reg) -> int:
         print('  plugin_dir = "~/friday"   # where the friday plugin is cloned on the node')
         print(f"then re-run `friday nodes --setup {n.name}`.")
         return 1
-    print(f"friday will set these keys in ~/.claude/settings.json on {n.name} ({n.ssh}):")
-    for k, v in SETUP_KEYS.items():
-        print(f"  {k} = {json.dumps(v)}")
-    print("other keys are kept; the old file is saved once as settings.json.friday-bak.")
-    print("trust, credentials and permission rules are not touched.")
+    is_agy = getattr(n, "client", "claude") == "agy"
+    if not is_agy:
+        print(f"friday will set these keys in ~/.claude/settings.json on {n.name} ({n.ssh}):")
+        for k, v in SETUP_KEYS.items():
+            print(f"  {k} = {json.dumps(v)}")
+        print("other keys are kept; the old file is saved once as settings.json.friday-bak.")
+        print("trust, credentials and permission rules are not touched.")
     if n.push == "container":
         print(f"push = \"container\": it builds friday-dash:local on {n.name} if missing, runs "
               f"`docker compose -f {n.plugin_dir.rstrip('/')}/{PUSH_COMPOSE} up -d` there (service friday-push, "
@@ -1660,7 +1716,8 @@ def cmd_nodes_setup(a, reg) -> int:
         print(f"it also installs and enables the systemd user timer friday-push.timer on {n.name} "
               "(~/.config/systemd/user/friday-push.{service,timer}), which runs `friday status --push` "
               "every 30 s; if a friday-push container exists there it is stopped and removed.")
-    print(f"and it runs `{n.plugin_dir.rstrip('/')}/bin/friday install` on {n.name}, which runs "
+    install_cmd = f"{n.plugin_dir.rstrip('/')}/bin/friday install" + (" --antigravity" if is_agy else "")
+    print(f"and it runs `{install_cmd}` on {n.name}, which runs "
           "the private `uv python install 3.12 --no-bin` if needed and writes ~/.local/bin/friday as a shim onto that checkout.")
     print(f"and it writes ~/.config/friday/node.toml on {n.name} (name, repos, dash URL), which "
           "`friday status --push` reads when the node has no nodes.toml.")
@@ -1672,6 +1729,10 @@ def cmd_nodes_setup(a, reg) -> int:
         if input("proceed? [y/N] ").strip().lower() not in ("y", "yes"):
             print("aborted; nothing changed")
             return 1
+    if is_agy:
+        rc = setup_node_file(n, reg)
+        rc = setup_install(n) or rc
+        return setup_push(n) or rc
     argv, stdin = ff.ssh_cmd(n, setup_script(n))
     try:
         r = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=60)
@@ -1768,8 +1829,9 @@ def cmd_nodes(a) -> int:
     down_said = False
     for n in reg.nodes.values():
         if not a.check:
+            client_txt = f" client={n.client}" if n.client != "claude" else ""
             print(f"{n.name:<12} {n.role:<7} {n.ssh:<24} {n.runtime:<9} "
-                  f"tags={','.join(n.tags) or '-'} repos={n.repos or '-'}")
+                  f"tags={','.join(n.tags) or '-'} repos={n.repos or '-'}{client_txt}")
             continue
         summary, fixes = check_node(n)
         hard = [f for f in fixes if not f.startswith("warning:")]
@@ -1855,19 +1917,6 @@ def dispatch_preconditions(root: Path, gid: str, node_name: str | None) -> dict:
         _refuse("unpushed", f"goal or directive files differ from {ref}",
                 f"publish the committed files to {ref.removeprefix('origin/')} on origin")
 
-    # the source ref's tracked settings allow friday's own commands (unattended sessions need them)
-    rc, txt = _git_out(["show", f"{ref}:.claude/settings.json"], root)
-    try:
-        allow = json.loads(txt)["permissions"]["allow"] if rc == 0 else []
-        allow = allow if isinstance(allow, list) else []
-    except (ValueError, KeyError, TypeError):
-        allow = []
-    lacking = [r for r in fc.FRIDAY_ALLOW if r not in allow]
-    if lacking:
-        _refuse("settings", f".claude/settings.json on {ref} lacks {len(lacking)} friday allow rule(s): "
-                + ", ".join(lacking),
-                "run `friday init`, then commit and push .claude/settings.json to " + ref.removeprefix("origin/"))
-
     # the friday plugin's own HEAD is on its origin (the node checks out that commit)
     plug = Path(os.environ.get("FRIDAY_PLUGIN_ROOT") or ff.PLUGIN_ROOT)
     rc, commit = _git_out(["rev-parse", "HEAD"], plug)
@@ -1907,6 +1956,21 @@ def dispatch_preconditions(root: Path, gid: str, node_name: str | None) -> dict:
         _refuse("unreachable", f"node {', '.join(x.name for x in pool)} not reachable",
                 f"check that `ssh {n.ssh}` works non-interactively (`friday nodes --check`)")
     node = min(up, key=lambda n: loads[n.name])  # ties: registry order
+
+    # for Claude nodes, the source ref's tracked settings must allow friday's own commands
+    if getattr(node, "client", "claude") == "claude":
+        rc, txt = _git_out(["show", f"{ref}:.claude/settings.json"], root)
+        try:
+            allow = json.loads(txt)["permissions"]["allow"] if rc == 0 else []
+            allow = allow if isinstance(allow, list) else []
+        except (ValueError, KeyError, TypeError):
+            allow = []
+        lacking = [r for r in fc.FRIDAY_ALLOW if r not in allow]
+        if lacking:
+            _refuse("settings", f".claude/settings.json on {ref} lacks {len(lacking)} friday allow rule(s): "
+                    + ", ".join(lacking),
+                    "run `friday init`, then commit and push .claude/settings.json to " + ref.removeprefix("origin/"))
+
     return {"goal": gid, "directives": remaining, "base": base, "source_ref": ref, "plugin": plug,
             "plugin_commit": commit, "node": node, "load": loads[node.name], "reason": why,
             "registry": reg}

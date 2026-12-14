@@ -1,8 +1,8 @@
 """Shared logic for friday's hooks and the `friday` CLI. Standard library only.
 
 Concepts
-- Project config: `.claude/friday.json` at the repo root (optional; without it only the
-  deny list applies). Keys: run_wrapper, run_only, hardware.
+- Project config: `.claude/friday.json` at the repo root, falling back to `.agents/friday.json`
+  (optional; without either only the deny list applies). Keys: run_wrapper, run_only, hardware.
 - Directive: `docs/directives/<id>.md`; goal: `docs/goals/<goal>.md`. Both formats are defined
   once, by parse_directive_full / parse_goal and validate_directive / validate_goal below.
   parse_directive is the older header-only reader kept for the hooks, `start` and `verify`.
@@ -40,6 +40,10 @@ FRIDAY_ALLOW = [
               "path", "path *",
               "nodes", "nodes --check", "nodes --waiting", "nodes --clean * --dry-run", "dispatch --goal * --dry-run")
 ]
+
+
+PLAN_ONLY_FILES = frozenset({".claude/settings.json", ".agents/settings.json", ".agents/friday.json"})
+CONFIG_PATHS = (".claude/friday.json", ".agents/friday.json")
 
 
 # ---------------------------------------------------------------- git / paths
@@ -154,8 +158,8 @@ def directive_commits(root: Path | str, did: str) -> dict:
             raise ValueError(f"git diff-tree {sha} failed")
         fl = files.splitlines()
         # Plan commits live on the goal branch: they touch only goal/directive files (and the
-        # settings `friday init` merges) and are never a directive's own work, trailer or not.
-        if fl and all(f.startswith(("docs/goals/", "docs/directives/")) or f == ".claude/settings.json"
+        # settings/config files `friday init` or Antigravity tracks) and are never a directive's own work, trailer or not.
+        if fl and all(f.startswith(("docs/goals/", "docs/directives/")) or f in PLAN_ONLY_FILES
                       for f in fl):
             # after the recorded start point (runs/<id>/start) it is a plan edit made during the run
             if start and _git(["merge-base", "--is-ancestor", sha, start], root) is None:
@@ -171,10 +175,22 @@ def directive_commits(root: Path | str, did: str) -> dict:
 
 
 # ---------------------------------------------------------------- config
-def load_config(root: Path | None) -> dict:
+def config_path(root: Path | None) -> Path | None:
+    """The repo's friday config file: `.claude/friday.json` first, else `.agents/friday.json`, else None."""
     if root is None:
+        return None
+    root = Path(root)
+    for rel in CONFIG_PATHS:
+        p = root / rel
+        if p.is_file():
+            return p
+    return None
+
+
+def load_config(root: Path | None) -> dict:
+    p = config_path(root)
+    if p is None:
         return {}
-    p = root / ".claude" / "friday.json"
     try:
         cfg = json.loads(p.read_text())
     except (OSError, ValueError):
@@ -292,13 +308,17 @@ def _verbless_hardware_warnings(cfg: dict, rel: str) -> list[Issue]:
 
 
 def config_issues(root: Path | None) -> list[Issue]:
-    """Errors for a bad `hardware_approval` in .claude/friday.json: a value other than `command`
-    or `session`, or a resource that is not a key of `hardware`."""
+    """Errors for a bad config in `.claude/friday.json` (or `.agents/friday.json`): bad
+    `hardware_approval` (a value other than `command` or `session`, or a resource not in
+    `hardware`), `bash_file_io`, `forge`, `rules`, or verbless hardware patterns."""
     if root is None:
         return []
-    rel = ".claude/friday.json"
+    p = config_path(root)
+    if p is None:
+        return []
+    rel = str(p.relative_to(Path(root)))
     try:
-        cfg = json.loads((root / rel).read_text())
+        cfg = json.loads(p.read_text())
     except (OSError, ValueError):
         return []
     if not isinstance(cfg, dict):
