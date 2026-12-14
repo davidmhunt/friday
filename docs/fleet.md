@@ -1,7 +1,8 @@
 # Fleet: running a goal on another machine
 
 A goal can run on a node other than the one you plan on. `friday dispatch --goal <g>` prepares a
-worktree on that node, starts a Claude session in tmux there, and the session messages your master
+worktree on that node, starts a Claude Code (`client = "claude"`, default) or Antigravity
+(`client = "agy"`) session in tmux there, and the session messages your master
 session when the goal lands or a directive blocks. This page is everything you need to add a node and
 dispatch to it.
 
@@ -56,6 +57,7 @@ tags = ["laptop"]
 role = "worker"
 ssh = "david@alfred-ts"
 runtime = "container"
+# client = "claude"        # "claude" (default) or "agy" (Google Antigravity)
 tags = ["gpu"]
 repos = "~/Documents"
 plugin_dir = "~/friday"
@@ -79,6 +81,7 @@ Keys of `report_to` and `[dash]` (top level) and of each `[node.<name>]` table:
 | `repos` | directory holding the node's repos (`~` allowed); required for master and worker |
 | `plugin_dir` | where the friday plugin is cloned on the node; required for master and worker |
 | `push` | `timer` (default) or `container`: how the node pushes its status to the dash (see "Push mode" below); any other value is a registry error that `friday check` and `friday nodes --check` report |
+| `client` | `claude` (default) or `agy` (Google Antigravity): which agent CLI `--check` probes, `--setup` configures, and `dispatch` launches in tmux |
 | `launcher` | how directives start; only `tmux` is supported (the default) |
 | `[dash]` `port` | port `friday dash` listens on (top-level `[dash]` table); default 8787 |
 
@@ -120,7 +123,7 @@ On each worker (and on the master, which is also a node):
 
 1. Tailscale with Tailscale SSH on, so `ssh <user@host>` works from the master without a prompt
    (dispatch uses `BatchMode=yes`). Alfred's is `david@alfred-ts`.
-2. `claude` installed, signed in, and current (`claude update`).
+2. The node's client installed and signed in: `claude` (`claude update` and `/login`) for `client = "claude"`, or `agy` (`agy login`) for `client = "agy"`.
 3. `gh auth login`, so the goal's PR can be opened.
 4. `tmux` installed.
 5. The friday clone at `plugin_dir` (`git clone <friday origin> ~/friday`). Dispatch checks out the
@@ -131,7 +134,7 @@ On each worker (and on the master, which is also a node):
    `friday nodes --setup <node>` do it). It installs Python 3.12 into friday's private directory (`~/.local/share/friday/python`, not on PATH), records the interpreter in
    `~/.local/state/friday/python` and writes a `~/.local/bin/friday` shim. After that just `friday`; remove
    it with `ssh <node> friday uninstall`.
-8. Trust `repos` once: run `claude` in that directory on the node and accept the trust prompt.
+8. (`client = "claude"` nodes) Trust `repos` once: run `claude` in that directory on the node and accept the trust prompt.
    Dispatch refuses (`untrusted`) until `repos` or a parent is trusted in `~/.claude.json`.
 
 Then check from the master:
@@ -141,22 +144,24 @@ friday nodes --check
 ```
 
 It probes each node over ssh and reports which are reachable and how many `friday-*` sessions run.
-For each master and worker it also reports two Claude Code first-run prompts that would stop a
+For each `client = "claude"` master and worker it also reports two Claude Code first-run prompts that would stop a
 dispatched session, because nobody is there to answer them:
 
 - `workflow prompt`: the workflow usage warning; cleared by `skipWorkflowUsageWarning: true`.
 - `auto-mode prompt`: the auto-mode opt-in; cleared by `skipAutoPermissionPrompt: true`.
 
 Each is a FAIL with the fix `friday nodes --setup <node>`. A missing or unparsable
-`~/.claude/settings.json` counts as both prompts.
+`~/.claude/settings.json` counts as both prompts. Nodes with `client = "agy"` skip the `~/.claude.json`
+trust, `~/.claude/settings.json` prompt-skip, and `claude plugin list` probes, and instead probe
+`agy --version` and `agy login --status`.
 
 For each node it reports `uv`, the recorded friday Python and its version, with the fixes
 `friday install` when none is recorded, it does not run, or it is older than 3.11.
 
 It also probes three worker prerequisites, each reported with a fix line when missing: `uv` (on PATH or
 `~/.local/bin`; install from https://docs.astral.sh/uv/getting-started/installation/), `gh auth status`
-(push credentials for `friday land`; run `gh auth login` on the node) and `claude auth status` (signed
-in; run `claude` and `/login` on the node). Sign-in and `gh auth login` are for a person to do: friday
+(push credentials for `friday land`; run `gh auth login` on the node) and client sign-in (`claude auth status`
+for `client = "claude"`, or `agy login --status` for `client = "agy"`). Sign-in and `gh auth login` are for a person to do: friday
 reports them and never does them.
 
 ### `friday nodes --setup <node>`
@@ -165,17 +170,18 @@ reports them and never does them.
 friday nodes --setup alfred [--yes]
 ```
 
-First prints `prerequisites:` with one line per item (`uv`, `gh auth`, `claude signed in`: ok, or
+First prints `prerequisites:` with one line per item (`uv`, `gh auth`, client sign-in: ok, or
 missing with its fix), the same probe `--check` runs. A missing item does not stop the settings step.
 For a node whose role is `target`, `--setup` changes nothing on the node: it prints the prerequisites and
 the `nodes.toml` edit that makes it a worker (`role = "worker"`, `repos`, `plugin_dir`) and exits 1; edit
 the registry and re-run it.
 
-Then prints the exact keys and the file (`~/.claude/settings.json` on that node), then asks `y/N` on the
+For `client = "claude"` nodes, it prints the exact keys and the file (`~/.claude/settings.json` on that node), then asks `y/N` on the
 terminal. Without a TTY it refuses unless you pass `--yes`. On confirmation it merges only those two keys
 into the file: other keys stay as they are, the file is written to a temp file and renamed, and the
 previous one is kept once as `settings.json.friday-bak`. It never touches trust, credentials or
-permission rules. Run `friday nodes --check` again afterwards.
+permission rules. For `client = "agy"` nodes, `--setup` skips `~/.claude/settings.json` and runs
+`friday install --antigravity` instead. Run `friday nodes --check` again afterwards.
 
 ### Push mode: timer or container
 
@@ -240,8 +246,8 @@ registry still wins.
 A plugin cannot grant permissions, so friday's own commands are allowed by rules in each repo's
 tracked `.claude/settings.json`. `friday init` merges them in (keeping other keys and rules, never
 touching `settings.local.json`) and does not commit; the plan skill runs it before the plan commit.
-A node clones the repo, so the rules reach it through git, and dispatch refuses (exit 27) a source
-ref that lacks them.
+A node clones the repo, so the rules reach it through git, and dispatch to a `client = "claude"` node
+refuses (exit 27) a source ref that lacks them.
 
 ### Setting up the master (learned on the laptop)
 
@@ -273,8 +279,8 @@ friday dispatch --goal <g> [--node <name>] [--report-to <session>] [--dry-run]
 ```
 
 `--dry-run` prints the prepare script and launch line and changes nothing on any node. A real run
-prepares the worktree over ssh, starts tmux session `friday-<g>` there running `claude` with Remote
-Control, and tells it to run the goal's remaining directives in order and land the goal.
+prepares the worktree over ssh, starts tmux session `friday-<g>` there running `claude` (with Remote
+Control) or `agy` (for `client = "agy"`), and tells it to run the goal's remaining directives in order and land the goal.
 
 ### Pre-approving commands for a dispatched run
 
@@ -365,13 +371,13 @@ Each refusal prints one line and a fix on stderr and exits with its own code.
 | node | 18 | `--node` names a missing node or a target |
 | unreachable | 19 | the chosen node did not answer over ssh |
 | report-to | 20 | no `--report-to` and no `report_to` in the registry |
-| settings | 27 | the source ref's `.claude/settings.json` lacks a friday allow rule; run `friday init`, commit and push |
+| settings | 27 | (`client = "claude"` nodes) the source ref's `.claude/settings.json` lacks a friday allow rule; run `friday init`, commit and push |
 
 The node itself can also refuse (the dispatch command exits with the node's code):
 
 | kind | exit | cause |
 |---|---|---|
-| untrusted | 30 | `repos` is not trusted in `~/.claude.json` |
+| untrusted | 30 | (`client = "claude"` nodes) `repos` is not trusted in `~/.claude.json` |
 | session | 31 | tmux session `friday-<g>` already exists |
 | origin | 32 | the clone's origin is missing or differs from the master's |
 | worktree | 33 | the worktree path already exists |

@@ -4,6 +4,13 @@
 
 ### Added
 
+- Native Google Antigravity (`agy`) support alongside Claude Code in the same repo and fleet (agy-01):
+  - `antigravity/` plugin wrapper (`plugin.json`, `hooks.json`, `agents/{implementer,runner,verifier}.md`, `skills/execute/SKILL.md`) sharing `skills/*` with zero duplication.
+  - `friday hook <event>` and `friday path [<relpath>]` subcommands, plus symmetric plugin management on `friday install` / `friday uninstall` (auto-detecting `claude` and `agy` on `PATH`, with `--claude`, `--antigravity`, and `--no-plugin` flags).
+  - Antigravity camelCase hook adapter in `hooks/friday_hook.py` (`PreToolUse`, `PostToolUse` `overwriteResult`, `Stop` `continue|allow`, waiting markers on `ask`/`force_ask`) sharing `~/.local/state/friday/leases/` via `agy:<rootConversationId>` for Claude ↔ Antigravity hardware lease mutual exclusion.
+  - `workflows/execute.py` porting `workflows/execute.js` to Antigravity's Python `run_workflow` runtime (direct `subprocess.run` for deterministic CLI steps; `agent()` for implement, fix, and read-only `research` review).
+  - `.agents/friday.json` config fallback and plan-only commit detection in `lib/friday_core.py`, and `client = "claude" | "agy"` per node in `nodes.toml` for `friday nodes --check`, `friday nodes --setup`, and `friday dispatch`.
+
 - On GitLab, merged-goal detection, `friday status`'s `pr` line, the merged-branch report and the dash's open-PR list use `glab`; each repo's snapshot carries its forge, the dash image installs a pinned glab, and `friday dash up` passes `GITLAB_TOKEN` from `glab auth token` in the environment (fg-04).
 
 - On GitLab, `friday land` opens or finds a merge request with `glab` (`FRIDAY_GLAB` overrides the binary) and prints `PR: <url>`; exit codes match the GitHub path, and a missing or signed-out glab gives exit 5 with the COMPARE line (fg-03).

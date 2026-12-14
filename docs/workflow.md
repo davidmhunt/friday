@@ -16,7 +16,7 @@ The full rules are in [spec.md](spec.md); this page is the walkthrough.
 
 ## Walkthrough
 
-1. **Plan.** `/friday:plan <goal>` in a session on Fable or Opus. It reads the repo, interviews
+1. **Plan.** `/friday:plan <goal>` in a session on a strong model (Opus, Fable, or Pro). It reads the repo, interviews
    you, runs `friday init`, and commits the goal file and its directives (`Status: proposed`) on the
    goal branch `friday/<goal>` (created from Base; never on Base) and pushes it.
 2. **Approve.** Read each directive's goal, steps, Verify, `## Allowed commands` and out-of-scope
@@ -24,15 +24,17 @@ The full rules are in [spec.md](spec.md); this page is the walkthrough.
    whole goal. If any directive has `## Allowed commands`, you run `friday approve --goal <g>` to publish
    the plan for pre-approval.
 3. **Execute.** `/friday:execute <id>` for the first directive; it runs a workflow in the background
-   (watch it with `/workflows`):
+   (`workflows/execute.js`, watch with `/workflows`, in Claude Code; `workflows/execute.py` via
+   `run_workflow` in Antigravity):
    - **Prepare**: `friday start <id> --no-gate` switches to the goal branch `friday/<goal>` (created
      from Base on the first directive), merges Base in, and commits nothing.
-   - **Implement**: one `implementer` per step, in order; `[heavy]` steps run on Opus.
-   - **Verify**: the `runner` runs the Verify command as one plain foreground call; on failure an
+   - **Implement**: one `implementer` per step, in order; `[heavy]` steps run on Opus (or `pro` in Antigravity).
+   - **Verify**: runs the Verify command as one plain foreground call (via `runner` in Claude Code,
+     or directly via `subprocess.run` in Antigravity); on failure an
      implementer fixes the root cause and it runs again, up to 4 rounds or until the same failure
      repeats twice. A Verify that never ran blocks at once as `Verify not run: <reason>`, with no
      fix rounds.
-   - **Review**: the `verifier` (Opus, read-only, fresh context) checks the directive's commits
+   - **Review**: the read-only verifier (Opus / `pro`, fresh context) checks the directive's commits
      (`friday commits <id>`) against the directive; real gaps get one fix round, then Verify and
      review again.
    - **Land**: `friday finish <id>` writes the record, then `friday land <id>` pushes the goal
@@ -59,8 +61,8 @@ continue, and you open the `## Review` bullets and run `friday accept <id>` (or
 `friday approve --goal <g>`, which publishes the plan's `## Allowed commands` for pre-approval.
 
 The workflow runs one agent at a time. Claude Code also caps any workflow at min(16, CPUs - 2)
-agents at once. Allow the `friday` commands in the project's `.claude/settings.json` (`friday init`
-does) so the workflow doesn't wait on a prompt for its own bookkeeping.
+agents at once. For Claude Code, allow the `friday` commands in the project's `.claude/settings.json`
+(`friday init` does) so the workflow doesn't wait on a prompt for its own bookkeeping.
 
 ```mermaid
 flowchart TD
@@ -161,12 +163,14 @@ not edit Status by hand. For a dispatched goal use
 
 For hands-on work (a bench session), run a directive in the session itself:
 `friday start <id>`, work, `friday finish <id>`. While a directive is active in a worktree, the Stop
-hook runs its Verify command whenever Claude tries to end a turn and sends it back to work if it
+hook runs its Verify command whenever the agent tries to end a turn and sends it back to work if it
 fails (up to 3 times, then it stops for you). `friday start <id> --no-gate` turns that off.
 
 ## Hooks
 
-Every rule, with its event, is in [spec.md](spec.md) section 9. In short:
+Both Claude Code (`hooks/hooks.json`) and Antigravity (`antigravity/hooks.json`, via `friday hook <event>`)
+run `hooks/friday_hook.py` with the same policy logic and shared hardware leases. Every rule, with
+its event and client-specific mapping, is in [spec.md](spec.md) section 9. In short:
 
 | Hook | Event | Effect |
 |---|---|---|

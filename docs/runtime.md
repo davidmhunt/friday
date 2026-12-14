@@ -1,8 +1,8 @@
 # Runtime: ./run and the dev container
 
-Claude Code runs on the host. Builds, tests and scripts go through a project's `./run`, which sends
+Your coding agent (Claude Code or Antigravity) runs on the host. Builds, tests and scripts go through a project's `./run`, which sends
 them into a dev container or runs them natively, per machine. This keeps environments identical
-across machines without running Claude inside a container (and without Docker-in-Docker).
+across machines without running the agent inside a container (and without Docker-in-Docker).
 
 The reference implementation is in CPSL_TI_Radar: `run`, `docker/dev/Dockerfile`,
 `docker/dev/compose.yaml`, `tools/check.sh`. Copy them and change the image's packages.
@@ -16,5 +16,5 @@ The reference implementation is in CPSL_TI_Radar: `run`, `docker/dev/Dockerfile`
 | `docker/dev/compose.override.yaml` (gitignored) | Per-machine devices, host networking, a proxy CA |
 | `FRIDAY_RUNTIME=native` or `~/.config/friday/runtime` | Machines without Docker run the same commands directly |
 
-In `.claude/friday.json`, `run_only` lists the tools that must go through `./run`; the hook
+In `.claude/friday.json` (or `.agents/friday.json`), `run_only` lists the tools that must go through `./run`; the hook
 refuses the bare form and names the wrapped one.

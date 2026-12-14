@@ -1,6 +1,6 @@
 # friday
 
-A Claude Code plugin for research repos: you plan a goal with the model, approve it once, and
+A plugin for Claude Code and Google Antigravity (`agy`) for research repos: you plan a goal with the model, approve it once, and
 friday executes it behind deterministic gates. Each unit of work is a **directive** with a
 `Verify:` command; it is done only when that command passes and an independent reviewer agrees.
 Hooks enforce what must never bend: a command deny list, running code through `./run`, hardware
@@ -16,20 +16,37 @@ constrain the work.
 git clone https://github.com/davidmhunt/friday ~/src/friday
 ```
 
+In Claude Code (optional if you let `friday install` below register plugins automatically):
+
 ```text
 /plugin marketplace add ~/src/friday
 /plugin install friday@friday
 ```
 
 ```bash
-python3 ~/src/friday/bin/friday install      # once per machine: links ~/.local/bin/friday to the clone
+python3 ~/src/friday/bin/friday install      # once per machine: installs Python 3.12, writes ~/.local/bin/friday, and installs plugins for detected clients
 friday --help                                # make sure ~/.local/bin is on PATH
 ```
 
-To update, run `git pull` in the clone, then
-`/plugin marketplace update friday`. `friday uninstall` removes the link again.
+`friday install` auto-detects `claude` and `agy` on `PATH` and installs/updates the friday plugin for whichever client(s) are present:
 
-Requires Claude Code with workflows (v2.1.154+) and `python3` on the host.
+| Setup | Command |
+|---|---|
+| Auto-detect (`claude`, `agy`, or both) | `friday install` |
+| Claude Code only | `friday install --claude` |
+| Antigravity only | `friday install --antigravity` (stages a self-contained copy of `skills/*` + `antigravity/*` and runs `agy plugin install`) |
+| CLI shim + Python only | `friday install --no-plugin` |
+
+To update on any machine:
+
+```bash
+cd ~/src/friday && git pull
+friday install
+```
+
+`friday uninstall` removes the shim, private Python, and installed plugins for detected clients (also accepts `--claude`, `--antigravity`, `--no-plugin`).
+
+Requires Claude Code with workflows (v2.1.154+) and/or Google Antigravity (`agy`), plus `uv` and `git` on the host.
 
 After that, just `friday ...`. On a node: `ssh <node> friday uninstall`. The `uv run` and
 `python3 <clone>/bin/friday` forms still work.
@@ -44,10 +61,10 @@ After that, just `friday ...`. On a node: `ssh <node> friday uninstall`. The `uv
 
 Start with [docs/getting-started.md](docs/getting-started.md), then the recipes for a
 [research](docs/recipes/research.md), [robot](docs/recipes/robot.md) or
-[PCB](docs/recipes/pcb.md) repo. Then review the PR (one per goal). The spec: [docs/spec.md](docs/spec.md). `friday status` in a shell (or ask Claude to run it) lists directives, the one
+[PCB](docs/recipes/pcb.md) repo. Then review the PR (one per goal). The spec: [docs/spec.md](docs/spec.md). `friday status` in a shell (or ask your agent to run it) lists directives, the one
 active in this worktree, and hardware leases. See [docs/workflow.md](docs/workflow.md).
 
-Slash commands for the same CLI forms, from any session with the plugin loaded (also over Remote Control):
+Slash commands work in both Claude Code and Antigravity (also over Remote Control):
 
 | Slash command | CLI form |
 |---|---|
@@ -61,12 +78,12 @@ Slash commands for the same CLI forms, from any session with the plugin loaded (
 | Part | What it does |
 |---|---|
 | `skills/plan` | Interviews you, writes directives with an executable `Verify:`, asks for approval |
-| `workflows/execute.js` | Prepare → implement each step → Verify (fix loop) → Opus review → land |
-| `agents/` | `implementer` (Sonnet; Opus for `[heavy]` steps), `verifier` (Opus, read-only), `runner` (Haiku, long and remote runs) |
-| `hooks/` | Deny list, `./run` enforcement, hardware prompt + lease, commit trailer, Verify gate on Stop |
+| `workflows/execute.js`, `workflows/execute.py` | Prepare → implement each step → Verify (fix loop) → independent review → land (`execute.js` for Claude Code, `execute.py` via `run_workflow` for Antigravity) |
+| `agents/`, `antigravity/` | Claude Code agents (`implementer`, `verifier`, `runner`) and the thin `antigravity/` plugin wrapper (`plugin.json`, `hooks.json`, `agents/`, `skills/execute`) sharing `skills/*` with zero duplication |
+| `hooks/` | Deny list, `./run` enforcement, hardware prompt + shared Claude ↔ Antigravity lease, commit trailer, Verify gate on Stop |
 | `skills/status`, `nodes`, `dispatch`, `clean` | User-invoked slash commands that run the CLI and summarise it |
 | `skills/` | `directive` (format), `hardware`, `long-jobs`, `data-artifacts` |
-| `bin/friday` | `status`, `init`, `new`, `start`, `verify`, `finish`, `accept`, `unblock`, `commits`, `land`, `release`, `result`, `check`, `parse`, `nodes`, `dispatch`, `session-end`, `install`, `uninstall`, `dash`; flags and exit codes in [docs/spec.md](docs/spec.md#7-commands) |
+| `bin/friday` | `status`, `init`, `new`, `start`, `verify`, `finish`, `accept`, `approve`, `unblock`, `commits`, `land`, `release`, `result`, `check`, `parse`, `nodes`, `dispatch`, `session-end`, `install`, `uninstall`, `hook`, `path`, `dash`; flags and exit codes in [docs/spec.md](docs/spec.md#7-commands) |
 
 ## The goal model
 
@@ -102,13 +119,16 @@ or directive file. The walkthrough is [docs/workflow.md](docs/workflow.md).
 
 A project adds three things (CPSL_TI_Radar is the worked example):
 
-- `CLAUDE.md`: facts the model can't infer from the code, under about 60 lines.
-- `.claude/friday.json`: the run wrapper, which tools must go through it, and hardware patterns.
+- `CLAUDE.md`: facts the model can't infer from the code, under about 60 lines. For dual-client or
+  Antigravity repos, symlink `AGENTS.md -> CLAUDE.md` so both clients read one source of truth.
+- `.claude/friday.json`: the run wrapper, which tools must go through it, and hardware patterns
+  (used by `friday` hooks and CLI regardless of client; `.agents/friday.json` works as a fallback).
 - `docs/directives/`: one file per directive.
 
-- `.claude/settings.json`: the friday allow rules, merged in by `friday init` (the plan skill runs it
-  before the plan commit). They live in the repo because a plugin cannot grant permissions, and
-  without them the auto-mode classifier can stop unattended `friday start` or `friday land`.
+- `.claude/settings.json`: the Claude Code friday allow rules, merged in by `friday init` (the plan
+  skill runs it before the plan commit). They live in the repo because a plugin cannot grant
+  permissions, and without them Claude Code's auto-mode classifier can stop unattended `friday start`
+  or `friday land`.
 
 Optionally a `./run` wrapper and dev container ([docs/runtime.md](docs/runtime.md)) and project
 skills under `.claude/skills/`.

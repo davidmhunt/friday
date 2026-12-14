@@ -1,7 +1,8 @@
 # friday (the plugin's own repo)
 
-friday is a Claude Code plugin: a CLI (`bin/friday`, `lib/friday_core.py`), hooks, skills,
-agents and a dashboard (`dash/`). The single reference for what it does is `docs/spec.md`.
+friday is a plugin for Claude Code and Google Antigravity (`agy`): a CLI (`bin/friday`,
+`lib/friday_core.py`), hooks, skills, agents, workflows and a dashboard (`dash/`). The single
+reference for what it does is `docs/spec.md`.
 
 ## Where things are
 - `docs/spec.md`: the spec (model, file formats, lifecycle, commands, hooks, config, limits).
@@ -9,13 +10,14 @@ agents and a dashboard (`dash/`). The single reference for what it does is `docs
 - `lib/friday_core.py`: parser, header fields, statuses. Exit codes are in `bin/friday`
   (`DISPATCH_EXIT`) and `lib/friday_fleet.py` (`PREPARE_EXIT`); the deny list is in
   `hooks/friday_hook.py` (`DENY`).
-- `hooks/`, `skills/`, `agents/`, `workflows/`: the plugin's parts.
+- `hooks/`, `skills/`, `agents/`, `workflows/`, `antigravity/`: the plugin's parts (`skills/` is
+  shared by both Claude Code and Antigravity; `antigravity/` is the thin Antigravity wrapper).
 - `docs/directives/<id>.md`: directives for friday's own development.
 
 ## Running the tests
 - Whole suite: `uv run --with pytest --with pyyaml pytest -q`
 - Docs and spec only: `uv run --with pytest --with pyyaml pytest -q tests/test_docs.py tests/test_spec.py`
-- Plugin manifest: `claude plugin validate .`
+- Plugin manifests: `claude plugin validate .` (staged `agy plugin validate --strict` is covered by `tests/test_install.py`)
 - `tests/test_spec.py` fails when docs/spec.md and the code disagree (commands, flags,
   header keys, statuses, exit codes, deny-list rules). Change both together.
 

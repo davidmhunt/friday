@@ -117,7 +117,8 @@ def _install_env(tmp_path, found):
     home = tmp_path / "home"
     home.mkdir(exist_ok=True)
     d, log = _logging_uv(tmp_path, found)
-    env = {**os.environ, "HOME": str(home), "PATH": f"{d}:{os.environ['PATH']}"}
+    base = tool_bin(tmp_path / "safebin")
+    env = {**os.environ, "HOME": str(home), "PATH": f"{d}:{base}"}
     env.pop("XDG_DATA_HOME", None)
     return env, log, home / ".local" / "share" / "friday" / "python"
 
