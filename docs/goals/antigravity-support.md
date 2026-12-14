@@ -1,5 +1,5 @@
 # antigravity-support: Claude Code and Antigravity work side by side in friday
-Status: approved
+Status: running
 Base: main
 Land: pr
 

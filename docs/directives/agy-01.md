@@ -1,5 +1,5 @@
 # agy-01: Add native Antigravity plugin packaging, shared hooks/leases, Python execute workflow, fleet interop, symmetric install/uninstall, and unified docs
-Status: approved
+Status: done
 Goal: antigravity-support
 Node: any
 Deliverable: code
@@ -52,3 +52,14 @@ and fleet, without breaking Claude Code plugin validation, installation, hooks, 
 - Live remote SSH dispatch to a physical fleet node (covered by unit tests with stub ssh/agy/claude).
 
 ## Log
+
+### 2026-12-13
+Commits:
+- cb17e3f Add Antigravity plugin wrapper, hook/path CLI commands, and symmetric install/uninstall
+- c45ac9a Add Antigravity hook I/O adapter and cross-session lease tests
+- dcaba2b Port execute workflow to Python and generalize plan/long-jobs skills
+- a01eab7 Add .agents/friday.json fallback and agy client fleet/dispatch support
+- 14064d3 Update docs, spec, and changelog for unified Claude + Antigravity support
+- 709b816 Fix Antigravity PreToolUse waiting-clear clobbering waiting markers
+Verify: Verify passed: uv run --with pytest --with pyyaml pytest -q tests/test_docs.py tests/test_spec.py tests/test_cli_surface.py tests/test_init.py tests/test_install.py tests/test_agy_hooks.py tests/test_execute_py.py tests/test_fleet_agy.py && uv run --with pytest --with pyyaml pytest -q && claude plugin validate .
+Independent review: gaps fixed in second review (1 gap(s) resolved)
