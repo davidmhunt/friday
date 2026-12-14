@@ -16,6 +16,8 @@
       "Bash(friday init)",
       "Bash(friday session-end)",
       "Bash(friday session-end *)",
+      "Bash(friday path)",
+      "Bash(friday path *)",
       "Bash(friday nodes)",
       "Bash(friday nodes --check)",
       "Bash(friday nodes --waiting)",

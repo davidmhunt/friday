@@ -287,9 +287,9 @@ how an unattended or dispatched run gets past the commands that would otherwise 
   hardware leases (a pre-approved hardware command still takes the lease and is still denied while
   another session holds it).
 - **What still prompts.** Everything else that is not allowed by `.claude/settings.json` or the
-  user's own Claude Code permissions. The friday allow rules in `.claude/settings.json`
+  user's own client permissions. The friday allow rules in `.claude/settings.json`
   (`friday init` merges them) cover `status`, `new`, `check`, `parse`, `start`, `verify`,
-  `finish`, `commits`, `result`, `land`, `init`, `session-end`, `nodes`, `nodes --check`,
+  `finish`, `commits`, `result`, `land`, `init`, `path`, `session-end`, `nodes`, `nodes --check`,
   `nodes --waiting`, `nodes --clean <node> --dry-run` and `dispatch --goal <g> --dry-run`. A real `dispatch`, a real
   `nodes --clean` and `release` are prompted on purpose and run unattended only when a directive
   lists them. `friday accept` can never be allowed.
@@ -325,7 +325,7 @@ merge-base of the goal's Base and the tip (HEAD, or `friday/<id>` for `Land: pr`
 exists) that carry a `Directive: <id>` line, minus friday's own record commits (`<id>: blocked`,
 `unblock`, `record results`, `accepted`). Commits on that range with no `Directive:` line that touch
 anything outside `docs/goals/` and `docs/directives/` are listed as `untracked`; the review treats
-each as a gap. A commit whose files are all under `docs/goals/`, `docs/directives/` or `.claude/settings.json` is plan-only (the plan commit on the goal branch): it is never the directive's work, with or without a `Directive:` line, and is excluded from `commits` and `untracked`. `friday start <id>` records the HEAD it starts from in `runs/<id>/start` (untracked; written only when absent, so a restart keeps the first point). A plan-only commit that is an ancestor of that point is the plan and stays excluded; one made after it is a plan edit made during the run and is listed as `plan <sha> <subject>` (with or without a trailer), which the review treats as a gap if it changes the directive's goal, steps, Verify, Rules or Allowed commands. When the file is absent (older runs) every plan-only commit is excluded. Two kinds of commit with no `Directive:` line are dropped from `untracked` because an earlier review already covered them: one that is an ancestor of the `runs/<id>/start` point (it was on the branch before this directive began, for example brought in by an earlier directive's merge of a side branch), and one reachable only through the second parent of a merge trailed with a different directive's id (that directive's review covered it; this holds when `runs/<id>/start` is absent). An untrailered commit made after start, and the commits of a merge trailed with this directive's own id, are still listed. The Log lists only own commits. The review and the Log's commit list use this set, so a restart never changes what
+each as a gap. A commit whose files are all under `docs/goals/`, `docs/directives/`, `.claude/settings.json`, `.agents/friday.json` or `.agents/settings.json` is plan-only (the plan commit on the goal branch): it is never the directive's work, with or without a `Directive:` line, and is excluded from `commits` and `untracked`. `friday start <id>` records the HEAD it starts from in `runs/<id>/start` (untracked; written only when absent, so a restart keeps the first point). A plan-only commit that is an ancestor of that point is the plan and stays excluded; one made after it is a plan edit made during the run and is listed as `plan <sha> <subject>` (with or without a trailer), which the review treats as a gap if it changes the directive's goal, steps, Verify, Rules or Allowed commands. When the file is absent (older runs) every plan-only commit is excluded. Two kinds of commit with no `Directive:` line are dropped from `untracked` because an earlier review already covered them: one that is an ancestor of the `runs/<id>/start` point (it was on the branch before this directive began, for example brought in by an earlier directive's merge of a side branch), and one reachable only through the second parent of a merge trailed with a different directive's id (that directive's review covered it; this holds when `runs/<id>/start` is absent). An untrailered commit made after start, and the commits of a merge trailed with this directive's own id, are still listed. The Log lists only own commits. The review and the Log's commit list use this set, so a restart never changes what
 is reviewed.
 
 ## 7 Commands
@@ -353,15 +353,17 @@ also works). Exit codes: 0 success; a refusal with a message (for example "uncom
 | `friday result check <id> [--require 'K OP V']... [--files]` | the cheap Verify: the record exists, its commit is an ancestor of HEAD, each requirement holds (`OP` is one of `>= > <= < == !=`), with `--files` each recorded file still has its hash | 0 holds; 1 one line per unmet condition |
 | `friday check [<id> \| --goal G \| --all]` | validate goal and directive files (default all) | 0; 1 any error |
 | `friday parse <id> --json` / `friday parse --goal G --json` | the parsed file as JSON, with `errors` and `warnings`; includes `allowed` for a directive and `rules` (the repo's `friday.json` rules, then the goal's `## Rules`, then the directive's, deduplicated) | 0; 1 the file has errors; 2 file missing |
-| `friday nodes [--check]` | list the fleet registry; `--check` probes each node over ssh and the dash, including `uv`, the recorded friday Python and its version, `gh auth` and `claude` sign-in with fix lines, and the push mode (for `container`, whether the container runs) | 0; 1 no registry, or a master or worker failed the check |
+| `friday nodes [--check]` | list the fleet registry; `--check` probes each node over ssh and the dash, including `uv`, the recorded friday Python and its version, `gh auth`, client sign-in (`claude` or `agy` per the node's `client` key) with fix lines, and the push mode (for `container`, whether the container runs) | 0; 1 no registry, or a master or worker failed the check |
 | `friday nodes --waiting` | one line per session waiting on a prompt across the registry's master and worker nodes (node, goal, directive, age, message), read from each node's `friday status --json` over ssh | 0 none waiting; 10 some waiting; 2 a node unreachable |
-| `friday nodes --setup NODE [--yes]` | print the prerequisite probe (`uv`, `gh auth`, `claude` sign-in, each ok or with its fix) first; on a target print the `nodes.toml` edit that makes it a worker and change nothing; otherwise set the node's first-run prompt skips in its `~/.claude/settings.json`, write its `node.toml`, link `friday`, then set the push mode: the 30 s push timer (`push = "timer"`, default; stops a `friday-push` container) or the `friday-push` container (`push = "container"`: builds `friday-dash:local` if missing, `docker compose up -d` of `deploy/push.compose.yaml`, removes the timer; never prunes images); asks y/N (`--yes` skips, required without a terminal) | 0; 1 refused or failed, or the node is a target |
+| `friday nodes --setup NODE [--yes]` | print the prerequisite probe (`uv`, `gh auth`, client sign-in, each ok or with its fix) first; on a target print the `nodes.toml` edit that makes it a worker and change nothing; otherwise for `client = "claude"` set the node's first-run prompt skips in its `~/.claude/settings.json` (skipped for `client = "agy"`), write its `node.toml`, link `friday` (passing `--antigravity` on `agy` nodes), then set the push mode: the 30 s push timer (`push = "timer"`, default; stops a `friday-push` container) or the `friday-push` container (`push = "container"`: builds `friday-dash:local` if missing, `docker compose up -d` of `deploy/push.compose.yaml`, removes the timer; never prunes images); asks y/N (`--yes` skips, required without a terminal) | 0; 1 refused or failed, or the node is a target |
 | `friday nodes --clean NODE [--dry-run]` | remove finished goals' worktrees, branches, tmux sessions and trust entries on a node; `--dry-run` only plans | 0; 1 error; `--dry-run` without `--clean` exits 2 |
 | `friday dispatch --goal G [--node N] [--report-to S] [--dry-run]` | check, pick a node, prepare a worktree there and start a tmux session `friday-<G>` running the goal's directives; records it. `--dry-run` changes nothing | 0; 10-27 a refusal on the master (table below); 30-36 a refusal by the node; 1 launch failed |
 | `friday dispatch --goal G --resume [--unblock ID]... [--node N] [--report-to S] [--dry-run]` | restart a stopped goal in its existing worktree; `--unblock ID` (repeatable) first runs `friday unblock ID` there | 0; 16, 18, 19, 20; 21-26 (table below); 1 stop or launch failed |
 | `friday session-end --goal G` | close this dispatched session's own tmux session 10 s later, once the goal is `done` | 0; 1 refused (not dispatched, not that session, goal not done) |
-| `friday install [--bin-dir DIR]` | needs `uv`: run `uv python install 3.12 --no-bin --install-dir <private dir>` (`${XDG_DATA_HOME:-~/.local/share}/friday/python`), record the path from `UV_PYTHON_INSTALL_DIR=<private dir> uv python find --managed-python 3.12` in `~/.local/state/friday/python` (refusing a path outside the private dir), and write `DIR/friday` (default `~/.local/bin`) as an sh shim that execs that interpreter on this checkout's `bin/friday`; an old friday symlink is replaced | 0; 1 would overwrite something else, or `uv` failed |
-| `friday uninstall [--bin-dir DIR]` | remove that shim (or old link) when it is friday's, the recorded Python path, the private Python directory (`${XDG_DATA_HOME:-~/.local/share}/friday/python`), and this repo's `commit-msg` guard | 0; 1 not a friday link |
+| `friday install [--bin-dir DIR] [--claude] [--antigravity] [--no-plugin]` | needs `uv`: run `uv python install 3.12 --no-bin --install-dir <private dir>` (`${XDG_DATA_HOME:-~/.local/share}/friday/python`), record the path from `UV_PYTHON_INSTALL_DIR=<private dir> uv python find --managed-python 3.12` in `~/.local/state/friday/python` (refusing a path outside the private dir), and write `DIR/friday` (default `~/.local/bin`) as an sh shim that execs that interpreter on this checkout's `bin/friday`; an old friday symlink is replaced. By default also installs/updates the friday plugin for each detected client on PATH (`claude` via `claude plugin marketplace`, `agy` by staging a self-contained copy of `skills/*` + `antigravity/*` and running `agy plugin install`); `--claude` or `--antigravity` targets only the selected client(s), `--no-plugin` skips plugin management (mutually exclusive with `--claude`/`--antigravity`) | 0; 1 would overwrite something else, conflicting flags, or `uv`/plugin install failed |
+| `friday uninstall [--bin-dir DIR] [--claude] [--antigravity] [--no-plugin]` | remove that shim (or old link) when it is friday's, the recorded Python path, the private Python directory (`${XDG_DATA_HOME:-~/.local/share}/friday/python`), this repo's `commit-msg` guard, and (unless `--no-plugin`) uninstall the friday plugin from detected clients (or only `--claude` / `--antigravity`) | 0; 1 not a friday link, conflicting flags, or explicit plugin uninstall failed |
+| `friday hook <event>` | dispatch hook event (`pretool`, `posttool`, `stop`, `notification`, `waiting-clear`, `session-end`) to `hooks/friday_hook.py` on the shim's Python 3.12 (used by `antigravity/hooks.json` so hooks never hardcode checkout paths) | hook's own exit code; 1 hook script missing |
+| `friday path [<relpath>]` | print the resolved friday plugin checkout root, or the resolved path to `<relpath>` inside it (used by `antigravity/skills/execute/SKILL.md` to locate `workflows/execute.py`) | 0; 1 missing or escapes plugin root |
 | `friday dash [--bind ADDR]... [--no-self]` | serve the status API on 127.0.0.1 and the tailnet address (section 12) | 0; 1 |
 | `friday dash up` / `friday dash down` | start or stop the dash as a Docker Compose service | docker's exit code; 1 docker or registry missing. `up` passes `GH_TOKEN` (from `gh auth token`) and `GITLAB_TOKEN` (from `glab auth token`) to the container through the environment, never argv; a CLI that is not signed in leaves its token unset and prints why |
 
@@ -391,8 +393,8 @@ Master-side refusals print a one-line reason and a fix on stderr.
 | 24 | busy | `--resume`: session `friday-<g>` exists and is not idle at a prompt |
 | 25 | blocked | `--resume`: a remaining directive is blocked and not named by `--unblock` |
 | 26 | unblock | `--unblock` names a directive not in the goal, or the reset failed |
-| 27 | settings | the source ref's `.claude/settings.json` lacks a friday allow rule; run `friday init`, commit and push |
-| 30 | untrusted | node: `repos` is not trusted in `~/.claude.json` |
+| 27 | settings | (`client = "claude"` nodes) the source ref's `.claude/settings.json` lacks a friday allow rule; run `friday init`, commit and push |
+| 30 | untrusted | node (`client = "claude"`): `repos` is not trusted in `~/.claude.json` |
 | 31 | session | node: tmux session `friday-<g>` already exists |
 | 32 | origin | node: the clone's origin is missing or differs from the master's |
 | 33 | worktree | node: the worktree path already exists (use `--resume`) |
@@ -402,9 +404,14 @@ Master-side refusals print a one-line reason and a fix on stderr.
 
 ## 8 The execute workflow
 
-`/friday:execute <id>` runs `workflows/execute.js` in the background (watch it with `/workflows`).
-It runs one agent at a time. Each friday command is run as its own single Bash call so the repo's
-allow rules match it.
+`/friday:execute <id>` runs `workflows/execute.js` in the background in Claude Code (watch it with
+`/workflows`) or `workflows/execute.py` via `run_workflow` in Antigravity (invoked by
+`antigravity/skills/execute/SKILL.md` using `friday path workflows/execute.py`). Both implement the
+same state machine and run one agent at a time. In Claude Code, each friday command is run as its
+own single Bash call so the repo's allow rules match it; in Antigravity, `workflows/execute.py` runs
+deterministic CLI commands (`start`, `parse`, `Verify`, `finish`, `land`) directly via
+`subprocess.run` and reserves `agent()` for implement (`model="pro"` on `[heavy]` steps), fix, and
+read-only `research` review (`model="pro"`).
 
 1. **Prepare.** `friday start <id> --no-gate` first (goal branch, goal order, Base merge, marker),
    then `friday parse <id> --json` on the merged branch, so a directive added or amended on Base is
@@ -450,7 +457,7 @@ step exited 3, 4, 5, 6 or 7 (the output says why); and when you ran directives b
 
 **Without the workflow.** For hands-on work run a directive in your own session:
 `friday start <id>`, work, `friday finish <id>`. While a directive is active, the Stop hook runs its
-`Verify` each time Claude tries to end a turn (section 9.2).
+`Verify` each time the agent tries to end a turn (section 9.2).
 
 **Dispatched runs.** `friday dispatch --goal <g>` starts a session on a node that runs the goal's
 directives in order and sends the master `done <g> PR <url>`, `review <g> <ids> PR-pending` or
@@ -459,10 +466,21 @@ must already be allowed, by `.claude/settings.json` or by `## Allowed commands` 
 
 ## 9 Hooks
 
-Hooks are in `hooks/hooks.json` and run `hooks/friday_hook.py` through `bin/friday-python` (section 2). Each decision is deterministic and
+Hooks are registered in `hooks/hooks.json` (Claude Code, through `bin/friday-python`) and
+`antigravity/hooks.json` (Antigravity, through `friday hook <event>`); both run `hooks/friday_hook.py`
+with the same policy logic. Each decision is deterministic and
 its reason tells the agent the fix. A hook bug fails open: it prints an error to stderr and makes no
 decision rather than wedge a session. Rules in a PreToolUse run are combined: `deny` beats `ask`
 beats `allow`.
+
+**Antigravity hook parity.** `hooks/friday_hook.py` auto-detects Antigravity camelCase payloads
+(`toolCall`, `hookEventName`, `conversationId`, `rootConversationId`): `PreToolUse` on `run_command`
+emits `allow`, `deny`, `ask`, or `force_ask` JSON and writes `waiting/<goal>.json` on `ask`/`force_ask`
+(cleared by `pretool` on non-asking `PreToolUse` calls and by `waiting-clear` on `PostToolUse`/`Stop`);
+`PostToolUse` on `write_file` /
+`edit_file` returns format errors via `overwriteResult` (exit 0); and `Stop` emits `continue` on
+Verify failure (up to 3 times) or `allow` on pass, `Verify: none`, or user abort (releasing the
+session's hardware leases on terminal abort).
 
 ### 9.1 PreToolUse (matcher Bash)
 
@@ -506,7 +524,10 @@ The deny list, each rule traced to an incident or a hard rule:
 ### 9.3 Hardware leases
 
 `~/.local/state/friday/leases/<resource>.json` records the session, host, time and the command. One
-session holds a resource at a time. The lease is taken when the prompt is shown, not when the user
+session holds a resource at a time. Claude Code sessions use their `session_id`; Antigravity sessions
+use `agy:<rootConversationId>` (fallback `agy:<conversationId>`), sharing the same lease directory so
+Claude Code and Antigravity sessions mutually exclude each other while Antigravity subagents share
+their parent's lease. The lease is taken when the prompt is shown, not when the user
 answers it; it expires after 4 hours (`friday status` prints `expires in N min`), ends with the session, and is
 freed by hand with `friday release <resource>`.
 
@@ -549,7 +570,8 @@ PreToolUse hook does not prevent it, and `friday commits` shows such a commit as
 
 ## 11 Project config (`.claude/friday.json`)
 
-Optional, at the repo root. Without it only the deny list, the accept guard, the push and commit
+Optional, at the repo root (`.claude/friday.json`, with `.agents/friday.json` as a fallback when
+`.claude/friday.json` is absent). Without it only the deny list, the accept guard, the push and commit
 guards and pre-approval apply. A missing or unparsable file is read as empty.
 
 | Key | Meaning | Default |
@@ -600,9 +622,10 @@ Friday also reads the repo's tracked `.claude/settings.json` (the allow rules, m
 
 **Fleet.** A goal whose directives' `Node:` lines this machine does not satisfy runs on another
 machine: `friday dispatch --goal <g>` prepares a worktree on a node over Tailscale SSH and starts a
-Claude session in tmux there (Remote Control on); the session messages the master when the goal
+Claude Code (`client = "claude"`, default, Remote Control on) or Antigravity (`client = "agy"`)
+session in tmux there; the session messages the master when the goal
 lands or a directive blocks. Nodes are `master`, `worker` or `target` (SSH only, never runs
-Claude), listed in `nodes.toml`. Registry keys, routing, one-time node setup, `--resume`,
+an agent), listed in `nodes.toml`. Registry keys, routing, one-time node setup, `--resume`,
 cleaning and refusals: [fleet.md](fleet.md).
 
 **Dash.** `friday dash` on the master serves a read-only status page and API on 127.0.0.1 and the

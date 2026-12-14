@@ -1,7 +1,8 @@
 # Getting started
 
 This page takes you from a fresh machine and an existing git repo to a landed goal. It needs no
-other document. The model in one line: you plan a **goal** with Claude and approve it once, friday
+other document. The model in one line: you plan a **goal** with your coding agent (Claude Code or
+Antigravity) and approve it once, friday
 executes its **directives** on a branch `friday/<goal>`, each finishing only when its `Verify:`
 command passes and an independent reviewer agrees, and you review and merge one pull request.
 
@@ -9,22 +10,23 @@ command passes and an independent reviewer agrees, and you review and merge one 
 
 | Need | Why |
 |---|---|
-| Claude Code v2.1.154 or newer (`claude --version`) | friday's execute step is a Claude Code workflow |
+| Claude Code v2.1.154+ (`claude --version`) and/or Google Antigravity (`agy --version`) | friday's execute step runs as a Claude Code workflow (`workflows/execute.js`) or an Antigravity Python workflow (`workflows/execute.py`) |
 | `uv` ([install](https://docs.astral.sh/uv/getting-started/installation/)) | friday runs its CLI and hooks on a uv-managed Python 3.12, so an old system Python does not matter; `friday install` fetches it |
 | `git` | friday works on branches and commits in your repo |
 | `gh`, signed in (`gh auth login`, check with `gh auth status`) | `friday land --goal` opens the pull request; without it the push still works and friday prints a compare URL |
 | an `origin` remote on the repo, pushed to GitHub | the goal branch is pushed to it and the PR targets a branch on it |
 
-Run Claude on a model such as Fable or Opus for the planning session.
+Run a strong reasoning model (such as Opus or Pro) for the planning session.
 
 ## 2. Install the plugin
 
-Clone the repo, add the clone as a local marketplace, install the plugin from it, then put
-`friday` on your PATH:
+Clone the repo and run `friday install` once per machine:
 
 ```bash
 git clone https://github.com/davidmhunt/friday ~/src/friday
 ```
+
+In Claude Code (optional if you let `friday install` below register plugins automatically):
 
 ```text
 /plugin marketplace add ~/src/friday
@@ -32,12 +34,24 @@ git clone https://github.com/davidmhunt/friday ~/src/friday
 ```
 
 ```bash
-python3 ~/src/friday/bin/friday install      # once per machine: installs Python 3.12 into friday's private directory (not on PATH), records it, writes the ~/.local/bin/friday shim
+python3 ~/src/friday/bin/friday install      # installs Python 3.12 into friday's private directory, writes ~/.local/bin/friday, and installs plugins for detected clients
 friday --help                                # make sure ~/.local/bin is on PATH
 ```
 
-To update, run `git pull` in the clone, then
-`/plugin marketplace update friday`. `friday uninstall` removes the shim, the recorded Python and the private Python directory again.
+`friday install` auto-detects `claude` and `agy` on `PATH` and installs or updates the plugin for
+whichever client(s) are installed (pass `--claude`, `--antigravity`, or `--no-plugin` to select
+explicitly).
+
+To update on any machine:
+
+```bash
+cd ~/src/friday && git pull
+friday install
+```
+
+`friday uninstall` removes the shim, the recorded Python, the private Python directory, and the
+installed plugin(s) for detected clients (or only `--claude` / `--antigravity`; `--no-plugin` keeps
+plugins).
 
 If you installed a 1.2 pre-release, `friday install` had put uv's Python 3.12 on PATH and made other projects' `uv run` pick it. Undo that: remove `~/.local/bin/python3.12` if it links into uv's directory, run `uv python uninstall 3.12` if nothing else uses it, then run `friday install`.
 
@@ -53,9 +67,10 @@ friday init
 
 `friday init` commits nothing. It writes:
 
-- `.claude/settings.json` (tracked): merges in the allow rules for the `friday` commands, so an
-  unattended `friday start` or `friday land` is not stopped by a permission prompt. A plugin
-  cannot grant permissions, so these live in your repo. It never touches `settings.local.json`.
+- `.claude/settings.json` (tracked): merges in the Claude Code allow rules for the `friday`
+  commands, so an unattended `friday start` or `friday land` is not stopped by a permission prompt.
+  A plugin cannot grant permissions, so these live in your repo. It never touches
+  `settings.local.json`.
 - `.git/hooks/commit-msg`: a git hook that, while a directive is active, refuses a commit whose
   message lacks a final `Directive: <id>` line. An existing hook of yours is kept as
   `commit-msg.local` and still runs first. `git commit --no-verify` bypasses it on purpose.
@@ -63,9 +78,11 @@ friday init
 Then add, and commit, the project's own files:
 
 - `CLAUDE.md`: facts about the project the model cannot infer from the code (how to build and
-  test, layout, conventions), under about 60 lines. Plans are only as good as this file.
+  test, layout, conventions), under about 60 lines. Plans are only as good as this file. If you also
+  use Antigravity, symlink `AGENTS.md -> CLAUDE.md` so both clients read the same file.
 - `.claude/friday.json` (optional): the run wrapper, which tools must go through it, and
-  `hardware` patterns for commands that touch a device. Without it friday applies only its deny
+  `hardware` patterns for commands that touch a device (used by `friday` hooks and CLI regardless of
+  client; `.agents/friday.json` is read as a fallback). Without it friday applies only its deny
   list and guards. See [spec.md section 11](spec.md#11-project-config-claudefriday-json).
   ```json
   { "run_wrapper": "./run", "run_only": ["python", "uv", "pytest"] }
@@ -90,7 +107,7 @@ gh repo edit --enable-squash-merge --enable-merge-commit=false --enable-rebase-m
 
 ## 4. Plan a goal
 
-Start Claude Code in the repo with the plugin loaded and say what you want:
+Start Claude Code or Antigravity in the repo with the plugin loaded and say what you want:
 
 ```text
 /friday:plan add range-limit checks for chirp configs
@@ -202,7 +219,8 @@ upstream changes, and an amendment to the directive that is running takes effect
 /friday:execute note-01
 ```
 
-This runs a workflow in the background (watch it with `/workflows`). For each directive:
+This runs a workflow in the background (watch it with `/workflows` in Claude Code; Antigravity runs
+`workflows/execute.py` via `run_workflow`). For each directive:
 
 1. **Prepare**: `friday start` switches to `friday/<goal>` (created from Base the first time),
    merges Base in, and commits nothing.
@@ -219,7 +237,7 @@ A goal with several directives runs them in order on the same branch: run `/frid
 each in turn. When the last directive is done (and all earlier ones are), friday opens the goal's
 one pull request into Base by itself.
 
-You can see where things stand with `friday status` (in a shell, or ask Claude to run it).
+You can see where things stand with `friday status` (in a shell, or ask your agent to run it).
 
 ### A directive that needs your eyes
 

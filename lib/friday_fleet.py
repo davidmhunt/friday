@@ -36,6 +36,7 @@ ROLES = ("master", "worker", "target")
 RUNTIMES = ("container", "native")
 LAUNCHERS = ("tmux",)
 PUSH_MODES = ("timer", "container")
+CLIENTS = ("claude", "agy")
 DASH_PORT = 8787
 
 
@@ -55,6 +56,7 @@ class Node:
     launcher: str = "tmux"
     tailnet: str = ""  # optional tailnet device name when it differs from the host in `ssh`
     push: str = "timer"  # how the node pushes its status: the systemd timer or the friday-push container
+    client: str = "claude"  # agent CLI on this node: "claude" or "agy"
 
 
 @dataclass
@@ -172,6 +174,10 @@ def load_nodes(path) -> Registry:
         if push not in PUSH_MODES:
             raise RegistryError(
                 f"node '{name}': unknown 'push' {push!r} (expected one of {', '.join(PUSH_MODES)})")
+        client = raw.get("client", "claude")
+        if client not in CLIENTS:
+            raise RegistryError(
+                f"node '{name}': unknown 'client' {client!r} (expected one of {', '.join(CLIENTS)})")
         tags = raw.get("tags", [])
         if not isinstance(tags, list) or not all(isinstance(t, str) for t in tags):
             raise RegistryError(f"node '{name}': 'tags' must be a list of strings")
@@ -185,7 +191,7 @@ def load_nodes(path) -> Registry:
         tailnet = raw.get("tailnet", "")
         if tailnet != "":
             _str(name, "tailnet", tailnet)
-        nodes[name] = Node(name, role, ssh, runtime, list(tags), repos, plugin_dir, launcher, tailnet, push)
+        nodes[name] = Node(name, role, ssh, runtime, list(tags), repos, plugin_dir, launcher, tailnet, push, client)
     return Registry(path, report_to, nodes, dash_port)
 
 
@@ -377,7 +383,9 @@ def parse_plugin_install(text: str) -> tuple:
 
 def probe_plugin_install(node, timeout: int = 60) -> str:
     """Ask `node` whether friday is installed from its plugin_dir. Returns the state string;
-    any failure is `unknown` (callers then keep `--plugin-dir`)."""
+    any failure is `unknown` (callers then keep `--plugin-dir`). Skipped for `agy` nodes."""
+    if getattr(node, "client", "claude") == "agy":
+        return ""
     import subprocess
     argv, stdin = ssh_cmd(node, plugin_install_lines(node) + "\n")
     try:
@@ -408,22 +416,8 @@ def prepare_script(node, goal: str, repo_name: str, origin_url: str, base: str,
     repos = remote_path(node.repos)
     plugin = remote_path(node.plugin_dir)
     branch = f"friday/{goal}"
-    return f"""set -u
-refuse() {{ echo "FRIDAY_REFUSE $1: $2"; exit "$3"; }}
-REPOS={repos}
-PLUGIN={plugin}
-PY="$PLUGIN/bin/friday-python"
-REPO_NAME={q(repo_name)}
-ORIGIN={q(origin_url)}
-GOAL={q(goal)}
-BRANCH={q(branch)}
-BASE={q(base)}
-COMMIT={q(plugin_commit)}
-mkdir -p "$REPOS" || refuse git "cannot create $REPOS" {code['git']}
-REPOS=$(cd "$REPOS" && pwd -P)
-CLONE="$REPOS/$REPO_NAME"
-WT="$REPOS/$REPO_NAME.friday/$GOAL"
-# trust: repos or a parent must be accepted in ~/.claude.json
+    is_agy = getattr(node, "client", "claude") == "agy"
+    trust_check = "" if is_agy else f"""# trust: repos or a parent must be accepted in ~/.claude.json
 "$PY" - "$REPOS" <<'PY' || refuse untrusted "$REPOS is not trusted in ~/.claude.json" {code['untrusted']}
 import json, os, sys
 p = os.path.realpath(sys.argv[1])
@@ -438,35 +432,8 @@ while True:
         sys.exit(1)
     p = os.path.dirname(p)
 PY
-if tmux has-session -t "=friday-$GOAL" 2>/dev/null; then
-  refuse session "tmux session friday-$GOAL already exists" {code['session']}
-fi
-# plugin: fetch and check out the master's commit, detached
-git -C "$PLUGIN" fetch -q origin && git -C "$PLUGIN" checkout -q --detach "$COMMIT" \\
-  || refuse plugin "cannot check out $COMMIT in $PLUGIN" {code['plugin']}
-# repo: reuse a matching clone, else clone from the master's origin
-norm() {{ u=${{1%/}}; echo "${{u%.git}}"; }}
-if [ -e "$CLONE" ]; then
-  have=$(git -C "$CLONE" remote get-url origin 2>/dev/null) \\
-    || refuse origin "$CLONE has no origin remote (master origin: $ORIGIN)" {code['origin']}
-  [ "$(norm "$have")" = "$(norm "$ORIGIN")" ] \\
-    || refuse origin "origin mismatch at $CLONE: node has $have, master has $ORIGIN" {code['origin']}
-else
-  git clone -q "$ORIGIN" "$CLONE" || refuse git "clone of $ORIGIN failed" {code['git']}
-fi
-[ -e "$WT" ] && refuse worktree "worktree $WT already exists" {code['worktree']}
-if git -C "$CLONE" show-ref --verify --quiet "refs/heads/$BRANCH"; then
-  refuse branch "local branch $BRANCH already exists in $CLONE" {code['branch']}
-fi
-git -C "$CLONE" fetch -q origin || refuse git "fetch in $CLONE failed" {code['git']}
-if git -C "$CLONE" show-ref --verify --quiet "refs/remotes/origin/$BRANCH"; then
-  git -C "$CLONE" worktree add -q -b "$BRANCH" --track "$WT" "origin/$BRANCH" \\
-    || refuse git "worktree add failed" {code['git']}
-else
-  git -C "$CLONE" worktree add -q --no-track -b "$BRANCH" "$WT" "origin/$BASE" \\
-    || refuse git "worktree add from origin/$BASE failed" {code['git']}
-fi
-# trust the new worktree (repos was trusted above): add it to ~/.claude.json, atomically
+"""
+    trust_write = "" if is_agy else f"""# trust the new worktree (repos was trusted above): add it to ~/.claude.json, atomically
 "$PY" - "$WT" <<'PY' || refuse untrusted "cannot record trust for $WT in ~/.claude.json" {code['untrusted']}
 import json, os, shutil, sys, tempfile
 wt = os.path.realpath(sys.argv[1])
@@ -494,7 +461,51 @@ except (OSError, ValueError):
     sys.exit(1)
 print("FRIDAY_TRUSTED " + wt)
 PY
-echo "FRIDAY_WORKTREE $WT"
+"""
+    return f"""set -u
+refuse() {{ echo "FRIDAY_REFUSE $1: $2"; exit "$3"; }}
+REPOS={repos}
+PLUGIN={plugin}
+PY="$PLUGIN/bin/friday-python"
+REPO_NAME={q(repo_name)}
+ORIGIN={q(origin_url)}
+GOAL={q(goal)}
+BRANCH={q(branch)}
+BASE={q(base)}
+COMMIT={q(plugin_commit)}
+mkdir -p "$REPOS" || refuse git "cannot create $REPOS" {code['git']}
+REPOS=$(cd "$REPOS" && pwd -P)
+CLONE="$REPOS/$REPO_NAME"
+WT="$REPOS/$REPO_NAME.friday/$GOAL"
+{trust_check}if tmux has-session -t "=friday-$GOAL" 2>/dev/null; then
+  refuse session "tmux session friday-$GOAL already exists" {code['session']}
+fi
+# plugin: fetch and check out the master's commit, detached
+git -C "$PLUGIN" fetch -q origin && git -C "$PLUGIN" checkout -q --detach "$COMMIT" \\
+  || refuse plugin "cannot check out $COMMIT in $PLUGIN" {code['plugin']}
+# repo: reuse a matching clone, else clone from the master's origin
+norm() {{ u=${{1%/}}; echo "${{u%.git}}"; }}
+if [ -e "$CLONE" ]; then
+  have=$(git -C "$CLONE" remote get-url origin 2>/dev/null) \\
+    || refuse origin "$CLONE has no origin remote (master origin: $ORIGIN)" {code['origin']}
+  [ "$(norm "$have")" = "$(norm "$ORIGIN")" ] \\
+    || refuse origin "origin mismatch at $CLONE: node has $have, master has $ORIGIN" {code['origin']}
+else
+  git clone -q "$ORIGIN" "$CLONE" || refuse git "clone of $ORIGIN failed" {code['git']}
+fi
+[ -e "$WT" ] && refuse worktree "worktree $WT already exists" {code['worktree']}
+if git -C "$CLONE" show-ref --verify --quiet "refs/heads/$BRANCH"; then
+  refuse branch "local branch $BRANCH already exists in $CLONE" {code['branch']}
+fi
+git -C "$CLONE" fetch -q origin || refuse git "fetch in $CLONE failed" {code['git']}
+if git -C "$CLONE" show-ref --verify --quiet "refs/remotes/origin/$BRANCH"; then
+  git -C "$CLONE" worktree add -q -b "$BRANCH" --track "$WT" "origin/$BRANCH" \\
+    || refuse git "worktree add failed" {code['git']}
+else
+  git -C "$CLONE" worktree add -q --no-track -b "$BRANCH" "$WT" "origin/$BASE" \\
+    || refuse git "worktree add from origin/$BASE failed" {code['git']}
+fi
+{trust_write}echo "FRIDAY_WORKTREE $WT"
 """
 
 
@@ -526,9 +537,16 @@ def launch_line(node, goal: str, worktree: str, master_host: str, directives: li
 
     `installed` is the probe state (see plugin_install_lines): `same` means friday is installed
     and enabled from the node's plugin_dir, so `--plugin-dir` is omitted (hooks and skills load once).
+    For `node.client == "agy"`, launches `agy` with `-p` placed after `--print-timeout`.
     """
     import shlex
     q = shlex.quote
+    if getattr(node, "client", "claude") == "agy":
+        prompt = run_text(goal, directives) + "\n\n" + report_text(goal, report_to)
+        return " ".join([
+            "tmux new -d -s", q(f"friday-{goal}"), "-c", q(worktree),
+            "env", q(f"FRIDAY_RUNTIME={node.runtime}"), q(f"FRIDAY_DISPATCHED_FROM={master_host}"),
+            "agy --mode auto --print-timeout 0s -p", q(prompt)])
     plugin_flag = [] if installed == "same" else ["--plugin-dir", remote_path(node.plugin_dir)]
     return " ".join([
         "tmux new -d -s", q(f"friday-{goal}"), "-c", q(worktree),
@@ -868,11 +886,8 @@ def clean_script(node, items: list, dry_run: bool = False) -> str:
     rows = "\n".join(f"{shlex.quote(i['repo'])} {shlex.quote(i['goal'])} {shlex.quote(i['path'])}"
                      for i in items)
     py = remote_path(node.plugin_dir.rstrip("/") + "/bin/friday-python")
-    return f"""set -u
-PY={py}
-DRY={1 if dry_run else 0}
-{IDLE_SH}
-untrust() {{
+    is_agy = getattr(node, "client", "claude") == "agy"
+    untrust_def = "" if is_agy else """untrust() {
 "$PY" - "$1" <<'PY'
 import json, os, sys, tempfile
 wt = sys.argv[1]
@@ -882,7 +897,7 @@ try:
     projects = data.get("projects") if isinstance(data, dict) else None
     if not isinstance(projects, dict):
         sys.exit(0)
-    keys = {{k for k in (wt, os.path.realpath(wt)) if k in projects}}
+    keys = {k for k in (wt, os.path.realpath(wt)) if k in projects}
     if not keys:
         sys.exit(0)
     for k in keys:
@@ -895,8 +910,15 @@ try:
 except (OSError, ValueError):
     sys.exit(1)
 PY
-}}
-while read -r repo goal wt; do
+}
+"""
+    untrust_dry = "" if is_agy else '    echo "FRIDAY_WOULD $id: remove projects[$wt] from ~/.claude.json"\n'
+    untrust_call = "" if is_agy else '  untrust "$wt" || echo "FRIDAY_KEPT $id could not remove the trust entry from ~/.claude.json"\n'
+    return f"""set -u
+PY={py}
+DRY={1 if dry_run else 0}
+{IDLE_SH}
+{untrust_def}while read -r repo goal wt; do
   [ -n "$repo" ] || continue
   eval "repo=$repo goal=$goal wt=$wt"
   id="$repo/$goal"
@@ -911,8 +933,7 @@ while read -r repo goal wt; do
     echo "FRIDAY_WOULD $id: git worktree remove $wt"
     echo "FRIDAY_WOULD $id: git -C $clone branch -D friday/$goal"
     echo "FRIDAY_WOULD $id: git -C $clone worktree prune"
-    echo "FRIDAY_WOULD $id: remove projects[$wt] from ~/.claude.json"
-    continue
+{untrust_dry}    continue
   fi
   [ -e "$wt" ] && {{
     err=$(git -C "$clone" worktree remove "$wt" 2>&1) || {{ echo "FRIDAY_KEPT $id worktree remove refused: $(printf '%s' "$err" | head -n 1)"; continue; }}
@@ -920,8 +941,7 @@ while read -r repo goal wt; do
   [ "$has_session" = 1 ] && tmux kill-session -t "=friday-$goal" 2>/dev/null
   git -C "$clone" branch -D "friday/$goal" >/dev/null 2>&1
   git -C "$clone" worktree prune
-  untrust "$wt" || echo "FRIDAY_KEPT $id could not remove the trust entry from ~/.claude.json"
-  echo "FRIDAY_CLEANED $id"
+{untrust_call}  echo "FRIDAY_CLEANED $id"
 done <<'FRIDAY_ROWS'
 {rows}
 FRIDAY_ROWS

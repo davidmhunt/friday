@@ -27,11 +27,14 @@ repos = "~/Documents"
 plugin_dir = "~/friday"
 # launcher: how directives are started; only "tmux" is supported.
 # launcher = "tmux"
+# client: agent CLI on this node: "claude" (default) or "agy" (Google Antigravity).
+# client = "claude"
 
 [node.alfred]
 role = "worker"
 ssh = "david@alfred-ts"
 # runtime = "container"
+# client = "claude"
 # tags = ["gpu"]
 repos = "~/Documents"
 plugin_dir = "~/friday"

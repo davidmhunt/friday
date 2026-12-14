@@ -44,9 +44,14 @@
                                     check preconditions, pick a node (refusals have their own exit codes)
   friday dispatch --goal <g> --resume [--unblock ID]...
                                     resume the goal's session; --unblock ID (repeatable) unblocks that directive first
-  friday install [--bin-dir DIR]    install Python 3.12 with uv, record it, and write the DIR/friday shim
-                                    (default ~/.local/bin) that runs this checkout's bin/friday on it
-  friday uninstall [--bin-dir DIR]  remove that shim (or old link) when it belongs to a friday checkout, and the record
+  friday install [--bin-dir DIR] [--claude] [--antigravity] [--no-plugin]
+                                    install Python 3.12 with uv, record it, write the DIR/friday shim (default ~/.local/bin),
+                                    and install/update plugins for detected clients (or only --claude / --antigravity; --no-plugin skips plugins)
+  friday uninstall [--bin-dir DIR] [--claude] [--antigravity] [--no-plugin]
+                                    remove that shim (or old link) when it belongs to a friday checkout, the record,
+                                    and plugins for detected (or selected) clients
+  friday hook <event>               run friday's hook handler (pretool, posttool, stop, notification, waiting-clear, session-end)
+  friday path [<relpath>]           print the resolved friday plugin checkout root (or a path inside it)
   friday dash [--bind ADDR]... [--no-self]
                                     serve the status API on 127.0.0.1 and this node's tailnet IP (port: [dash] port);
                                     --no-self: do not collect the master's own snapshot (it pushes it)
@@ -63,6 +68,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -1157,12 +1163,15 @@ print("FRIDAY_PROBE reads_outside=" + ("blocked:" + ",".join(blocked) if blocked
 """
 
 
-_PREREQ_SH = "\n".join([
+_PREREQ_COMMON_SH = "\n".join([
     'PATH="$HOME/.local/bin:$PATH"',
     'command -v uv >/dev/null 2>&1 && echo "FRIDAY_PROBE uv=ok" || echo "FRIDAY_PROBE uv=missing"',
     'if ! command -v gh >/dev/null 2>&1; then echo "FRIDAY_PROBE gh=missing"',
     'elif gh auth status >/dev/null 2>&1; then echo "FRIDAY_PROBE gh=ok"',
     'else echo "FRIDAY_PROBE gh=nologin"; fi',
+])
+
+_PREREQ_CLAUDE_AUTH_SH = "\n".join([
     'a=$(claude auth status 2>/dev/null)',
     'case "$a" in',
     '  *\'"loggedIn": true\'*|*\'"loggedIn":true\'*) echo "FRIDAY_PROBE claude_auth=ok";;',
@@ -1170,6 +1179,20 @@ _PREREQ_SH = "\n".join([
     '  *) echo "FRIDAY_PROBE claude_auth=unknown";;',
     'esac',
 ])
+
+_PREREQ_AGY_AUTH_SH = "\n".join([
+    'if ! command -v agy >/dev/null 2>&1; then echo "FRIDAY_PROBE agy_auth=unknown"',
+    'elif agy login --status >/dev/null 2>&1; then echo "FRIDAY_PROBE agy_auth=ok"',
+    'else echo "FRIDAY_PROBE agy_auth=no"; fi',
+])
+
+_PREREQ_SH = _PREREQ_COMMON_SH + "\n" + _PREREQ_CLAUDE_AUTH_SH
+
+
+def _prereq_sh(node) -> str:
+    if getattr(node, "client", "claude") == "agy":
+        return _PREREQ_COMMON_SH + "\n" + _PREREQ_AGY_AUTH_SH
+    return _PREREQ_SH
 
 
 _PYVER_SH = "\n".join([
@@ -1209,12 +1232,20 @@ def prereq_fixes(node, got) -> list:
         fixes.append(f"fix: install gh on {node.name}, then run `gh auth login` on {node.name}")
     elif gh != "ok":
         fixes.append(f"fix: run `gh auth login` on {node.name} (push credentials for `friday land`)")
-    ca = got.get("claude_auth", "unknown")
-    if ca == "no":
-        fixes.append(f"fix: run `claude` and `/login` on {node.name} (claude is not signed in)")
-    elif ca != "ok":
-        fixes.append(f"warning: could not tell whether claude is signed in on {node.name}; "
-                     f"if not, run `claude` and `/login` on {node.name}")
+    if getattr(node, "client", "claude") == "agy":
+        aa = got.get("agy_auth", "unknown")
+        if aa == "no":
+            fixes.append(f"fix: run `agy login` on {node.name} (agy is not signed in)")
+        elif aa != "ok":
+            fixes.append(f"warning: could not tell whether agy is signed in on {node.name}; "
+                         f"if not, run `agy login` on {node.name}")
+    else:
+        ca = got.get("claude_auth", "unknown")
+        if ca == "no":
+            fixes.append(f"fix: run `claude` and `/login` on {node.name} (claude is not signed in)")
+        elif ca != "ok":
+            fixes.append(f"warning: could not tell whether claude is signed in on {node.name}; "
+                         f"if not, run `claude` and `/login` on {node.name}")
     return fixes
 
 
@@ -1229,12 +1260,24 @@ _PUSH_PROBE_SH = "\n".join([
 
 def probe_script(node, prereqs=False) -> str:
     if node.role == "target":
-        return "echo FRIDAY_PROBE reach=ok\n" + (_PREREQ_SH + "\n" if prereqs else "")
+        return "echo FRIDAY_PROBE reach=ok\n" + (_prereq_sh(node) + "\n" if prereqs else "")
     repos, plug = _remote_path(node.repos), _remote_path(node.plugin_dir)
     py = f"{plug}/bin/friday-python"
+    is_agy = getattr(node, "client", "claude") == "agy"
+    client_ver = ('v=$(agy --version 2>/dev/null | head -n1); echo "FRIDAY_PROBE agy=${v:-missing}"'
+                  if is_agy else
+                  'v=$(claude --version 2>/dev/null | head -n1); echo "FRIDAY_PROBE claude=${v:-missing}"')
+    claude_probes = [] if is_agy else [
+        f"if [ -x {py} ]; then",
+        f'  t=$(FRIDAY_P={repos} {py} -c {shlex.quote(_TRUST_PY)} 2>/dev/null); echo "FRIDAY_PROBE trust=${{t:-unknown}}"',
+        'else echo "FRIDAY_PROBE trust=unknown"; fi',
+        f"if [ -x {py} ]; then {py} -c {shlex.quote(_SETTINGS_PY)} 2>/dev/null; fi",
+        f"if [ -x {py} ]; then {py} -c {shlex.quote(_READS_PY)} 2>/dev/null; fi",
+    ]
+    plugin_probe = [] if is_agy else [ff.plugin_install_lines(node)]
     return "\n".join([
         "echo FRIDAY_PROBE reach=ok",
-        'v=$(claude --version 2>/dev/null | head -n1); echo "FRIDAY_PROBE claude=${v:-missing}"',
+        client_ver,
         'for t in tmux git; do command -v $t >/dev/null 2>&1 && echo "FRIDAY_PROBE $t=ok" || echo "FRIDAY_PROBE $t=missing"; done',
         "n=$(tmux list-sessions -F '#{session_name}' 2>/dev/null | grep -c '^friday-'); "
         'echo "FRIDAY_PROBE sessions=${n:-0}"',
@@ -1247,14 +1290,10 @@ def probe_script(node, prereqs=False) -> str:
         f'  if [ "$(readlink -f "$t")" = "$(readlink -f {plug}/bin/friday)" ]; then echo "FRIDAY_PROBE friday=ok"',
         '  else echo "FRIDAY_PROBE friday=$t"; fi',
         'else echo "FRIDAY_PROBE friday=$(readlink -f "$f")"; fi',
-        f"if [ -x {py} ]; then",
-        f'  t=$(FRIDAY_P={repos} {py} -c {shlex.quote(_TRUST_PY)} 2>/dev/null); echo "FRIDAY_PROBE trust=${{t:-unknown}}"',
-        'else echo "FRIDAY_PROBE trust=unknown"; fi',
-        f"if [ -x {py} ]; then {py} -c {shlex.quote(_SETTINGS_PY)} 2>/dev/null; fi",
-        f"if [ -x {py} ]; then {py} -c {shlex.quote(_READS_PY)} 2>/dev/null; fi",
+        *claude_probes,
         _PYVER_SH,
-        _PREREQ_SH,
-        ff.plugin_install_lines(node),
+        _prereq_sh(node),
+        *plugin_probe,
     ] + ([_PUSH_PROBE_SH] if node.push == "container" else [])) + "\n"
 
 
@@ -1274,9 +1313,15 @@ def check_node(node, prereqs=False) -> tuple:
     if node.role == "target":
         return "reachable", (prereq_fixes(node, got) if prereqs else [])
     fixes = []
-    cl = got.get("claude", "missing")
-    if cl == "missing":
-        fixes.append(f"fix: install Claude Code on {node.name} (claude not on PATH or ~/.local/bin)")
+    is_agy = getattr(node, "client", "claude") == "agy"
+    if is_agy:
+        ag = got.get("agy", "missing")
+        if ag == "missing":
+            fixes.append(f"fix: install Antigravity on {node.name} (agy not on PATH or ~/.local/bin)")
+    else:
+        cl = got.get("claude", "missing")
+        if cl == "missing":
+            fixes.append(f"fix: install Claude Code on {node.name} (claude not on PATH or ~/.local/bin)")
     for t in ("tmux", "git"):
         if got.get(t) != "ok":
             fixes.append(f"fix: install {t} on {node.name}")
@@ -1287,29 +1332,31 @@ def check_node(node, prereqs=False) -> tuple:
         fixes.append(f"friday on PATH: missing; fix: `friday nodes --setup {node.name}`")
     elif fr != "ok":
         fixes.append(f"friday on PATH: points at {fr}; fix: `friday nodes --setup {node.name}`")
-    trust = got.get("trust")
-    if trust == "unknown":
-        fixes.append(f"fix: trust in ~/.claude.json cannot be read on {node.name} (no friday Python); "
-                     f"run `friday install` there (it installs friday's private Python 3.12)")
-    elif trust != "ok":
-        fixes.append(f"fix: run `claude` once in {node.repos} on {node.name} and accept the trust prompt")
+    if not is_agy:
+        trust = got.get("trust")
+        if trust == "unknown":
+            fixes.append(f"fix: trust in ~/.claude.json cannot be read on {node.name} (no friday Python); "
+                         f"run `friday install` there (it installs friday's private Python 3.12)")
+        elif trust != "ok":
+            fixes.append(f"fix: run `claude` once in {node.repos} on {node.name} and accept the trust prompt")
     fixes += prereq_fixes(node, got)
     fixes += python_fixes(node, got)
-    for key, label in (("workflow", "workflow prompt"), ("auto", "auto-mode prompt")):
-        if got.get(key) != "ok":
-            fixes.append(f"{label}: run `friday nodes --setup {node.name}`")
-    reads = got.get("reads_outside", "unknown")
-    if reads.startswith("blocked"):
-        fixes.append(f"warning: {node.name} blocks reads outside the working directories "
-                     f"(permissions.{reads.split(':', 1)[-1].replace(',', ', permissions.')}), so a session that reads another repo will "
-                     f"prompt; have the directive copy what it needs into the goal branch, or allow the read on the node "
-                     f"(docs/fleet.md, Directives that need another repo)")
-    inst = got.get("install", "unknown")
-    if inst == "other":
-        fixes.append(f"warning: friday is installed from {got.get('install_dir', '?')}, not plugin_dir "
-                     f"{node.plugin_dir}, on {node.name}: two copies exist; dispatch keeps --plugin-dir")
-    elif inst == "disabled":
-        fixes.append(f"warning: friday is installed but disabled on {node.name}; dispatch keeps --plugin-dir")
+    if not is_agy:
+        for key, label in (("workflow", "workflow prompt"), ("auto", "auto-mode prompt")):
+            if got.get(key) != "ok":
+                fixes.append(f"{label}: run `friday nodes --setup {node.name}`")
+        reads = got.get("reads_outside", "unknown")
+        if reads.startswith("blocked"):
+            fixes.append(f"warning: {node.name} blocks reads outside the working directories "
+                         f"(permissions.{reads.split(':', 1)[-1].replace(',', ', permissions.')}), so a session that reads another repo will "
+                         f"prompt; have the directive copy what it needs into the goal branch, or allow the read on the node "
+                         f"(docs/fleet.md, Directives that need another repo)")
+        inst = got.get("install", "unknown")
+        if inst == "other":
+            fixes.append(f"warning: friday is installed from {got.get('install_dir', '?')}, not plugin_dir "
+                         f"{node.plugin_dir}, on {node.name}: two copies exist; dispatch keeps --plugin-dir")
+        elif inst == "disabled":
+            fixes.append(f"warning: friday is installed but disabled on {node.name}; dispatch keeps --plugin-dir")
     if node.push == "container":
         pc = got.get("push_container", "unknown")
         if pc == "nodocker":
@@ -1318,10 +1365,17 @@ def check_node(node, prereqs=False) -> tuple:
             fixes.append(f"fix: the friday-push container is not running on {node.name}; "
                          f"run `friday nodes --setup {node.name}`")
     push_txt = "push container " + got.get("push_container", "?") if node.push == "container" else "push timer"
-    summary = (f"reachable, claude {cl}, tmux {got.get('tmux', '?')}, git {got.get('git', '?')}, "
-               f"{got.get('sessions', '?')} friday-* sessions, plugin_dir {got.get('plugin', '?')}, friday on PATH: {fr if fr in ('ok', 'missing') else 'points at ' + fr}, trust {trust or '?'}, "
-               f"outside-reads {'prompts' if reads.startswith('blocked') else reads}, plugin install {inst}, "
-               f"python {got.get('pyver', got.get('python', '?'))}, {push_txt}, uv {got.get('uv', '?')}, gh {got.get('gh', '?')}, claude auth {got.get('claude_auth', '?')}")
+    if is_agy:
+        summary = (f"reachable, agy {ag}, tmux {got.get('tmux', '?')}, git {got.get('git', '?')}, "
+                   f"{got.get('sessions', '?')} friday-* sessions, plugin_dir {got.get('plugin', '?')}, "
+                   f"friday on PATH: {fr if fr in ('ok', 'missing') else 'points at ' + fr}, "
+                   f"python {got.get('pyver', got.get('python', '?'))}, {push_txt}, "
+                   f"uv {got.get('uv', '?')}, gh {got.get('gh', '?')}, agy auth {got.get('agy_auth', '?')}")
+    else:
+        summary = (f"reachable, claude {cl}, tmux {got.get('tmux', '?')}, git {got.get('git', '?')}, "
+                   f"{got.get('sessions', '?')} friday-* sessions, plugin_dir {got.get('plugin', '?')}, friday on PATH: {fr if fr in ('ok', 'missing') else 'points at ' + fr}, trust {trust or '?'}, "
+                   f"outside-reads {'prompts' if reads.startswith('blocked') else reads}, plugin install {inst}, "
+                   f"python {got.get('pyver', got.get('python', '?'))}, {push_txt}, uv {got.get('uv', '?')}, gh {got.get('gh', '?')}, claude auth {got.get('claude_auth', '?')}")
     return summary, fixes
 
 
@@ -1574,8 +1628,9 @@ def setup_push(n) -> int:
 def setup_install(n) -> int:
     """Run `<plugin_dir>/bin/friday install` on the node so `friday` is on its PATH."""
     # install runs the private `uv python install 3.12` itself; ~/.local/bin (where uv lives) is not on a non-interactive PATH
+    flag = " --antigravity" if getattr(n, "client", "claude") == "agy" else ""
     script = (f'PATH="$HOME/.local/bin:$PATH"\n'
-              f"{_node_py(n)} {ff.remote_path(n.plugin_dir.rstrip('/') + '/bin/friday')} install\n")
+              f"{_node_py(n)} {ff.remote_path(n.plugin_dir.rstrip('/') + '/bin/friday')} install{flag}\n")
     argv, stdin = ff.ssh_cmd(n, script)
     try:
         r = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=60)
@@ -1593,9 +1648,14 @@ def setup_install(n) -> int:
 
 def prerequisite_lines(node, got) -> list:
     """One line per worker prerequisite the probe covers: `name: ok`, or `name: missing` plus its fix."""
-    ca = got.get("claude_auth", "unknown")
+    if getattr(node, "client", "claude") == "agy":
+        aa = got.get("agy_auth", "unknown")
+        auth_item = ("agy signed in", aa == "ok", "unknown" if aa == "unknown" else "missing")
+    else:
+        ca = got.get("claude_auth", "unknown")
+        auth_item = ("claude signed in", ca == "ok", "unknown" if ca == "unknown" else "missing")
     items = [("uv", got.get("uv") == "ok", "missing"), ("gh auth", got.get("gh") == "ok", "missing"),
-             ("claude signed in", ca == "ok", "unknown" if ca == "unknown" else "missing")]
+             auth_item]
     fixes = iter(prereq_fixes(node, got))  # one fix per failing item, in the same order
     lines = []
     for label, ok, state in items:
@@ -1609,7 +1669,7 @@ def prerequisite_lines(node, got) -> list:
 
 def print_prerequisites(n) -> None:
     """Probe the node and print `prerequisites:` with one line each. Person-only items are reported, never done."""
-    script = "echo FRIDAY_PROBE reach=ok\n" + _PREREQ_SH + "\n"
+    script = "echo FRIDAY_PROBE reach=ok\n" + _prereq_sh(n) + "\n"
     argv, stdin = ff.ssh_cmd(n, script)
     try:
         r = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=60)
@@ -1640,11 +1700,13 @@ def cmd_nodes_setup(a, reg) -> int:
         print('  plugin_dir = "~/friday"   # where the friday plugin is cloned on the node')
         print(f"then re-run `friday nodes --setup {n.name}`.")
         return 1
-    print(f"friday will set these keys in ~/.claude/settings.json on {n.name} ({n.ssh}):")
-    for k, v in SETUP_KEYS.items():
-        print(f"  {k} = {json.dumps(v)}")
-    print("other keys are kept; the old file is saved once as settings.json.friday-bak.")
-    print("trust, credentials and permission rules are not touched.")
+    is_agy = getattr(n, "client", "claude") == "agy"
+    if not is_agy:
+        print(f"friday will set these keys in ~/.claude/settings.json on {n.name} ({n.ssh}):")
+        for k, v in SETUP_KEYS.items():
+            print(f"  {k} = {json.dumps(v)}")
+        print("other keys are kept; the old file is saved once as settings.json.friday-bak.")
+        print("trust, credentials and permission rules are not touched.")
     if n.push == "container":
         print(f"push = \"container\": it builds friday-dash:local on {n.name} if missing, runs "
               f"`docker compose -f {n.plugin_dir.rstrip('/')}/{PUSH_COMPOSE} up -d` there (service friday-push, "
@@ -1654,7 +1716,8 @@ def cmd_nodes_setup(a, reg) -> int:
         print(f"it also installs and enables the systemd user timer friday-push.timer on {n.name} "
               "(~/.config/systemd/user/friday-push.{service,timer}), which runs `friday status --push` "
               "every 30 s; if a friday-push container exists there it is stopped and removed.")
-    print(f"and it runs `{n.plugin_dir.rstrip('/')}/bin/friday install` on {n.name}, which runs "
+    install_cmd = f"{n.plugin_dir.rstrip('/')}/bin/friday install" + (" --antigravity" if is_agy else "")
+    print(f"and it runs `{install_cmd}` on {n.name}, which runs "
           "the private `uv python install 3.12 --no-bin` if needed and writes ~/.local/bin/friday as a shim onto that checkout.")
     print(f"and it writes ~/.config/friday/node.toml on {n.name} (name, repos, dash URL), which "
           "`friday status --push` reads when the node has no nodes.toml.")
@@ -1666,6 +1729,10 @@ def cmd_nodes_setup(a, reg) -> int:
         if input("proceed? [y/N] ").strip().lower() not in ("y", "yes"):
             print("aborted; nothing changed")
             return 1
+    if is_agy:
+        rc = setup_node_file(n, reg)
+        rc = setup_install(n) or rc
+        return setup_push(n) or rc
     argv, stdin = ff.ssh_cmd(n, setup_script(n))
     try:
         r = subprocess.run(argv, input=stdin, capture_output=True, text=True, timeout=60)
@@ -1762,8 +1829,9 @@ def cmd_nodes(a) -> int:
     down_said = False
     for n in reg.nodes.values():
         if not a.check:
+            client_txt = f" client={n.client}" if n.client != "claude" else ""
             print(f"{n.name:<12} {n.role:<7} {n.ssh:<24} {n.runtime:<9} "
-                  f"tags={','.join(n.tags) or '-'} repos={n.repos or '-'}")
+                  f"tags={','.join(n.tags) or '-'} repos={n.repos or '-'}{client_txt}")
             continue
         summary, fixes = check_node(n)
         hard = [f for f in fixes if not f.startswith("warning:")]
@@ -1849,19 +1917,6 @@ def dispatch_preconditions(root: Path, gid: str, node_name: str | None) -> dict:
         _refuse("unpushed", f"goal or directive files differ from {ref}",
                 f"publish the committed files to {ref.removeprefix('origin/')} on origin")
 
-    # the source ref's tracked settings allow friday's own commands (unattended sessions need them)
-    rc, txt = _git_out(["show", f"{ref}:.claude/settings.json"], root)
-    try:
-        allow = json.loads(txt)["permissions"]["allow"] if rc == 0 else []
-        allow = allow if isinstance(allow, list) else []
-    except (ValueError, KeyError, TypeError):
-        allow = []
-    lacking = [r for r in fc.FRIDAY_ALLOW if r not in allow]
-    if lacking:
-        _refuse("settings", f".claude/settings.json on {ref} lacks {len(lacking)} friday allow rule(s): "
-                + ", ".join(lacking),
-                "run `friday init`, then commit and push .claude/settings.json to " + ref.removeprefix("origin/"))
-
     # the friday plugin's own HEAD is on its origin (the node checks out that commit)
     plug = Path(os.environ.get("FRIDAY_PLUGIN_ROOT") or ff.PLUGIN_ROOT)
     rc, commit = _git_out(["rev-parse", "HEAD"], plug)
@@ -1901,6 +1956,21 @@ def dispatch_preconditions(root: Path, gid: str, node_name: str | None) -> dict:
         _refuse("unreachable", f"node {', '.join(x.name for x in pool)} not reachable",
                 f"check that `ssh {n.ssh}` works non-interactively (`friday nodes --check`)")
     node = min(up, key=lambda n: loads[n.name])  # ties: registry order
+
+    # for Claude nodes, the source ref's tracked settings must allow friday's own commands
+    if getattr(node, "client", "claude") == "claude":
+        rc, txt = _git_out(["show", f"{ref}:.claude/settings.json"], root)
+        try:
+            allow = json.loads(txt)["permissions"]["allow"] if rc == 0 else []
+            allow = allow if isinstance(allow, list) else []
+        except (ValueError, KeyError, TypeError):
+            allow = []
+        lacking = [r for r in fc.FRIDAY_ALLOW if r not in allow]
+        if lacking:
+            _refuse("settings", f".claude/settings.json on {ref} lacks {len(lacking)} friday allow rule(s): "
+                    + ", ".join(lacking),
+                    "run `friday init`, then commit and push .claude/settings.json to " + ref.removeprefix("origin/"))
+
     return {"goal": gid, "directives": remaining, "base": base, "source_ref": ref, "plugin": plug,
             "plugin_commit": commit, "node": node, "load": loads[node.name], "reason": why,
             "registry": reg}
@@ -2304,10 +2374,146 @@ def _uv_python() -> str | None:
     return py
 
 
+HOOK_EVENTS = ("pretool", "posttool", "stop", "notification", "waiting-clear", "session-end")
+
+
+def cmd_hook(a) -> int:
+    hook_py = Path(__file__).resolve().parent.parent / "hooks" / "friday_hook.py"
+    if not hook_py.is_file():
+        print(f"friday: hook script not found at {hook_py}", file=sys.stderr)
+        return 1
+    return subprocess.run([sys.executable, str(hook_py), a.event]).returncode
+
+
+def cmd_path(a) -> int:
+    root = Path(__file__).resolve().parent.parent
+    if not a.relpath:
+        print(root)
+        return 0
+    target = (root / a.relpath).resolve()
+    try:
+        target.relative_to(root)
+    except ValueError:
+        print(f"friday: path escapes plugin root: {a.relpath}", file=sys.stderr)
+        return 1
+    if not target.exists():
+        print(f"friday: {a.relpath} not found in {root}", file=sys.stderr)
+        return 1
+    print(target)
+    return 0
+
+
+def _resolve_plugin_targets(a) -> tuple[bool, bool] | None:
+    if a.no_plugin and (a.claude or a.antigravity):
+        print("friday: --no-plugin cannot be combined with --claude or --antigravity", file=sys.stderr)
+        return None
+    if a.no_plugin:
+        return False, False
+    if a.claude or a.antigravity:
+        return bool(a.claude), bool(a.antigravity)
+    return shutil.which("claude") is not None, shutil.which("agy") is not None
+
+
+def _stage_antigravity_plugin(checkout: Path, dest: Path) -> Path:
+    """Create a self-contained plugin directory merging antigravity/ and shared skills/ (no external symlinks)."""
+    shutil.copytree(checkout / "antigravity", dest)
+    skills_src = checkout / "skills"
+    skills_dst = dest / "skills"
+    skills_dst.mkdir(parents=True, exist_ok=True)
+    if skills_src.is_dir():
+        for sk in sorted(skills_src.iterdir()):
+            if sk.is_dir() and not (skills_dst / sk.name).exists():
+                shutil.copytree(sk, skills_dst / sk.name)
+    return dest
+
+
+def _install_claude_plugin(checkout: Path) -> int:
+    claude = shutil.which("claude")
+    if not claude:
+        print("friday: claude is not on PATH; install Claude Code or omit --claude", file=sys.stderr)
+        return 1
+    r = subprocess.run([claude, "plugin", "marketplace", "add", str(checkout)], capture_output=True, text=True)
+    if r.returncode != 0:
+        r2 = subprocess.run([claude, "plugin", "marketplace", "update", "friday"], capture_output=True, text=True)
+        if r2.returncode != 0:
+            msg = (r2.stderr or r2.stdout or r.stderr or r.stdout).strip()
+            print(f"friday: `claude plugin marketplace` failed: {msg}", file=sys.stderr)
+            return 1
+    r = subprocess.run([claude, "plugin", "install", "friday@friday"], capture_output=True, text=True)
+    if r.returncode != 0:
+        r2 = subprocess.run([claude, "plugin", "update", "friday@friday"], capture_output=True, text=True)
+        if r2.returncode != 0:
+            msg = (r2.stderr or r2.stdout or r.stderr or r.stdout).strip()
+            print(f"friday: `claude plugin install friday@friday` failed: {msg}", file=sys.stderr)
+            return 1
+    print("friday: installed Claude Code plugin (friday@friday)")
+    return 0
+
+
+def _install_antigravity_plugin(checkout: Path) -> int:
+    agy = shutil.which("agy")
+    if not agy:
+        print("friday: agy is not on PATH; install Antigravity or omit --antigravity", file=sys.stderr)
+        return 1
+    if not (checkout / "antigravity" / "plugin.json").is_file():
+        print(f"friday: {checkout / 'antigravity' / 'plugin.json'} not found", file=sys.stderr)
+        return 1
+    with tempfile.TemporaryDirectory(prefix="friday-agy-plugin-") as td:
+        staged = _stage_antigravity_plugin(checkout, Path(td) / "friday")
+        r = subprocess.run([agy, "plugin", "install", str(staged)], capture_output=True, text=True)
+    if r.returncode != 0:
+        msg = (r.stderr or r.stdout).strip()
+        print(f"friday: `agy plugin install` failed: {msg}", file=sys.stderr)
+        return 1
+    print("friday: installed Antigravity plugin (friday)")
+    return 0
+
+
+def _uninstall_claude_plugin(explicit: bool) -> int:
+    claude = shutil.which("claude")
+    if not claude:
+        if explicit:
+            print("friday: claude is not on PATH", file=sys.stderr)
+            return 1
+        return 0
+    r = subprocess.run([claude, "plugin", "uninstall", "friday@friday"], capture_output=True, text=True)
+    if r.returncode == 0:
+        print("friday: uninstalled Claude Code plugin (friday@friday)")
+        return 0
+    msg = (r.stderr or r.stdout).strip()
+    if explicit and "not installed" not in msg.lower():
+        print(f"friday: `claude plugin uninstall friday@friday` failed: {msg}", file=sys.stderr)
+        return 1
+    return 0
+
+
+def _uninstall_antigravity_plugin(explicit: bool) -> int:
+    agy = shutil.which("agy")
+    if not agy:
+        if explicit:
+            print("friday: agy is not on PATH", file=sys.stderr)
+            return 1
+        return 0
+    r = subprocess.run([agy, "plugin", "uninstall", "friday"], capture_output=True, text=True)
+    if r.returncode == 0:
+        print("friday: uninstalled Antigravity plugin (friday)")
+        return 0
+    msg = (r.stderr or r.stdout).strip()
+    if explicit and "not installed" not in msg.lower():
+        print(f"friday: `agy plugin uninstall friday` failed: {msg}", file=sys.stderr)
+        return 1
+    return 0
+
+
 def cmd_install(a) -> int:
+    targets = _resolve_plugin_targets(a)
+    if targets is None:
+        return 1
+    want_claude, want_agy = targets
     d = _bin_dir(a)
     link = d / "friday"
     me = Path(__file__).resolve()
+    checkout = me.parent.parent
     if link.is_symlink():
         if not _is_friday_link(link):
             print(f"friday: {link} is a link to {os.readlink(link)}, which is not friday; not touching it",
@@ -2335,14 +2541,37 @@ def cmd_install(a) -> int:
         print(f"{d} is on PATH")
     else:
         print(f"{d} is not on PATH; add this line to ~/.profile:\n  export PATH=\"{d}:$PATH\"")
+    if want_claude:
+        rc = _install_claude_plugin(checkout)
+        if rc != 0:
+            return rc
+    if want_agy:
+        rc = _install_antigravity_plugin(checkout)
+        if rc != 0:
+            return rc
     return 0
 
 
 def cmd_uninstall(a) -> int:
+    targets = _resolve_plugin_targets(a)
+    if targets is None:
+        return 1
+    want_claude, want_agy = targets
     root = fc.repo_root(Path.cwd())
     if root is not None and fc.uninstall_commit_hook(root):
         print(f"friday: removed the commit-msg guard from {fc.hooks_dir(root)}")
-    return _uninstall_link(a)
+    rc = _uninstall_link(a)
+    if rc != 0:
+        return rc
+    if want_claude:
+        rc = _uninstall_claude_plugin(explicit=bool(a.claude))
+        if rc != 0:
+            return rc
+    if want_agy:
+        rc = _uninstall_antigravity_plugin(explicit=bool(a.antigravity))
+        if rc != 0:
+            return rc
+    return 0
 
 
 def _uninstall_link(a) -> int:
@@ -2441,7 +2670,11 @@ def main() -> int:
     s = sub.add_parser("dispatch"); s.add_argument("--goal", required=True); s.add_argument("--node"); s.add_argument("--report-to"); s.add_argument("--dry-run", action="store_true"); s.add_argument("--resume", action="store_true"); s.add_argument("--unblock", action="append", metavar="ID"); s.set_defaults(f=cmd_dispatch)
     s = sub.add_parser("session-end"); s.add_argument("--goal", required=True); s.set_defaults(f=cmd_session_end)
     for nm, fn in (("install", cmd_install), ("uninstall", cmd_uninstall)):
-        s = sub.add_parser(nm); s.add_argument("--bin-dir", metavar="DIR"); s.set_defaults(f=fn)
+        s = sub.add_parser(nm); s.add_argument("--bin-dir", metavar="DIR")
+        s.add_argument("--claude", action="store_true"); s.add_argument("--antigravity", action="store_true")
+        s.add_argument("--no-plugin", action="store_true"); s.set_defaults(f=fn)
+    s = sub.add_parser("hook"); s.add_argument("event", choices=HOOK_EVENTS); s.set_defaults(f=cmd_hook)
+    s = sub.add_parser("path"); s.add_argument("relpath", nargs="?"); s.set_defaults(f=cmd_path)
     s = sub.add_parser("dash"); s.add_argument("action", nargs="?", choices=["up", "down"]); s.add_argument("--bind", action="append", metavar="ADDR"); s.add_argument("--no-self", action="store_true"); s.set_defaults(f=cmd_dash)
     a = p.parse_args()
     return a.f(a)

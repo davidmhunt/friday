@@ -1,0 +1,50 @@
+{
+  "friday": {
+    "PreToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "friday hook pretool",
+            "timeout": 20
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "run_command|write_file|edit_file",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "friday hook posttool",
+            "timeout": 20
+          }
+        ]
+      },
+      {
+        "matcher": "*",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "friday hook waiting-clear",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "friday hook stop",
+        "timeout": 1900
+      },
+      {
+        "type": "command",
+        "command": "friday hook waiting-clear",
+        "timeout": 10
+      }
+    ]
+  }
+}

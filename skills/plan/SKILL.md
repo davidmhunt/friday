@@ -15,8 +15,8 @@ user approves the plan.
    on its goal branch (see step 5) instead of opening a new goal and PR. Propose a new goal only for
    unrelated work, and say why no open goal fits. A small fix with no open goal: offer to just do
    it (one-line fixes), or to start a goal broad enough to take more related work.
-2. **Understand the goal.** Read `CLAUDE.md`, the relevant code, and `friday status`. Then
-   interview the user with AskUserQuestion about what you cannot settle from the repo: the hard
+2. **Understand the goal.** Read `CLAUDE.md` (or `AGENTS.md` / project instructions), the relevant code, and `friday status`. Then
+   interview the user (using AskUserQuestion or asking directly) about what you cannot settle from the repo: the hard
    parts, edge cases, what "done" means, what is out of scope, and whether hardware is involved.
    Skip obvious questions. Keep going until you could defend every step.
 3. **Write the goal and its directives.** A goal is one user-visible capability, typically 3 to
@@ -80,16 +80,16 @@ user approves the plan.
    the plan **on the goal branch `friday/<goal>`, never on Base** (create it from Base with
    `git switch -c friday/<goal>` when it does not exist; main stays protected), adding `.claude/settings.json` when `friday init` changed it (message ends `Directive: <id>`; the plan commit may list several), and push the branch
    (`git push -u origin friday/<goal>`). When any directive has `## Allowed commands`, tell the user to
-   run `! friday approve --goal <goal>`: only the user's command publishes the plan to
+   run `friday approve --goal <goal>` (in Claude Code: `! friday approve --goal <goal>`): only the user's command publishes the plan to
    `origin/friday-plan/<goal>`, the copy pre-approval trusts; until then those commands prompt (`friday start` and `friday status` say so). If this machine does not
    satisfy the directives' `Node:` lines, offer to run the goal elsewhere with
-   `friday dispatch --goal <goal>` (see docs/fleet.md) instead of `/friday:execute` here.
+   `friday dispatch --goal <goal>` (see docs/fleet.md) instead of `/friday:execute` (or the `execute` skill) here.
    Extending or amending an approved goal later: make the change as a commit on `friday/<goal>` (never on Base),
    check it with `friday check --goal <goal>`, push the branch, and tell the user. When the change
-   touches `## Allowed commands`, ask the user to run `! friday approve --goal <goal>` again, since
+   touches `## Allowed commands`, ask the user to run `friday approve --goal <goal>` (in Claude Code: `! friday approve --goal <goal>`) again, since
    the published copy does not follow the branch. An amendment to the running directive takes
    effect when that directive restarts.
-6. **Hand off.** Tell the user how it runs: `/friday:execute <id>` for each directive, in order
+6. **Hand off.** Tell the user how it runs: `/friday:execute <id>` (or the `execute` skill) for each directive, in order
    (a workflow that implements, verifies and reviews on the goal branch; the goal lands as one PR
    with `friday land --goal <goal>`). Start the first if the user said to go ahead.
 

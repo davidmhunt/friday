@@ -1,8 +1,11 @@
 """friday install / uninstall against a temp bin dir."""
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
+
+import pytest
 
 from helpers import tool_bin  # noqa: E402
 
@@ -28,7 +31,7 @@ def fake_uv(tmp_path, real=False):
 
 
 def run(tmp_path, *args, path=""):
-    base = path or os.environ["PATH"]
+    base = path or tool_bin(tmp_path / "safebin")
     env = {**os.environ, "HOME": str(tmp_path / "home"), "PATH": f"{fake_uv(tmp_path)}:{base}"}
     return subprocess.run([sys.executable, str(FRIDAY), *args, "--bin-dir", str(tmp_path / "bin")],
                           capture_output=True, text=True, env=env, cwd=tmp_path)
@@ -194,3 +197,141 @@ def test_launcher_prefers_recorded_path(tmp_path):
     r = subprocess.run([str(FRIDAY.parent / "friday-python"), "x"], capture_output=True, text=True,
                        env={"HOME": str(home), "PATH": "/usr/bin:/bin"})
     assert r.stdout == "fake x\n" and r.stderr == ""
+
+
+def _stub_client(directory: Path, name: str, log: Path, body: str = "") -> Path:
+    directory.mkdir(parents=True, exist_ok=True)
+    p = directory / name
+    p.write_text(f'#!/bin/sh\necho "{name} $*" >> {log}\n{body}\nexit 0\n')
+    p.chmod(0o755)
+    return p
+
+
+def test_install_and_uninstall_both_clients_auto_detect(tmp_path):
+    clients = tmp_path / "clients"
+    log = tmp_path / "calls.log"
+    _stub_client(clients, "claude", log)
+    agy_check = (
+        'if [ "$1" = plugin ] && [ "$2" = install ]; then\n'
+        '  test -f "$3/plugin.json" && test -f "$3/hooks.json"\n'
+        '  test -f "$3/agents/implementer.md" && test -f "$3/skills/execute/SKILL.md"\n'
+        '  test -f "$3/skills/plan/SKILL.md"\n'
+        '  test -z "$(find "$3" -type l)"\n'
+        'fi'
+    )
+    _stub_client(clients, "agy", log, body=agy_check)
+    p = f"{clients}:{tool_bin(tmp_path / 'safebin')}"
+
+    r = run(tmp_path, "install", path=p)
+    assert r.returncode == 0, r.stderr
+    lines = log.read_text().splitlines()
+    assert f"claude plugin marketplace add {FRIDAY.resolve().parent.parent}" in lines
+    assert "claude plugin install friday@friday" in lines
+    assert any(l.startswith("agy plugin install ") for l in lines)
+
+    log.write_text("")
+    r = run(tmp_path, "uninstall", path=p)
+    assert r.returncode == 0, r.stderr
+    lines = log.read_text().splitlines()
+    assert "claude plugin uninstall friday@friday" in lines
+    assert "agy plugin uninstall friday" in lines
+
+
+def test_install_uninstall_client_flags(tmp_path):
+    clients = tmp_path / "clients"
+    log = tmp_path / "calls.log"
+    _stub_client(clients, "claude", log)
+    _stub_client(clients, "agy", log)
+    both = f"{clients}:{tool_bin(tmp_path / 'safebin')}"
+
+    # --no-plugin skips both even when both are on PATH
+    r = run(tmp_path, "install", "--no-plugin", path=both)
+    assert r.returncode == 0, r.stderr
+    assert not log.exists()
+    r = run(tmp_path, "uninstall", "--no-plugin", path=both)
+    assert r.returncode == 0, r.stderr
+    assert not log.exists()
+
+    # --claude only
+    r = run(tmp_path, "install", "--claude", path=both)
+    assert r.returncode == 0, r.stderr
+    lines = log.read_text().splitlines()
+    assert any(l.startswith("claude ") for l in lines)
+    assert not any(l.startswith("agy ") for l in lines)
+
+    # --antigravity only
+    log.write_text("")
+    r = run(tmp_path, "install", "--antigravity", path=both)
+    assert r.returncode == 0, r.stderr
+    lines = log.read_text().splitlines()
+    assert any(l.startswith("agy ") for l in lines)
+    assert not any(l.startswith("claude ") for l in lines)
+
+    # Conflicting flags
+    assert run(tmp_path, "install", "--no-plugin", "--claude", path=both).returncode == 1
+    assert run(tmp_path, "uninstall", "--no-plugin", "--antigravity", path=both).returncode == 1
+
+    # Explicit client flag when binary is absent fails clearly
+    assert run(tmp_path, "install", "--claude").returncode == 1
+    assert run(tmp_path, "install", "--antigravity").returncode == 1
+    assert run(tmp_path, "uninstall", "--claude").returncode == 1
+    assert run(tmp_path, "uninstall", "--antigravity").returncode == 1
+
+
+def test_install_claude_falls_back_to_update(tmp_path):
+    clients = tmp_path / "clients"
+    log = tmp_path / "calls.log"
+    body = (
+        'if [ "$2" = marketplace ] && [ "$3" = add ]; then exit 1; fi\n'
+        'if [ "$2" = install ]; then exit 1; fi'
+    )
+    _stub_client(clients, "claude", log, body=body)
+    r = run(tmp_path, "install", "--claude", path=f"{clients}:{tool_bin(tmp_path / 'safebin')}")
+    assert r.returncode == 0, r.stderr
+    lines = log.read_text().splitlines()
+    assert "claude plugin marketplace update friday" in lines
+    assert "claude plugin update friday@friday" in lines
+
+
+def test_friday_path_and_hook(tmp_path):
+    root = FRIDAY.resolve().parent.parent
+    r = subprocess.run([sys.executable, str(FRIDAY), "path"], capture_output=True, text=True)
+    assert r.returncode == 0 and r.stdout.strip() == str(root)
+    r = subprocess.run([sys.executable, str(FRIDAY), "path", "bin/friday"], capture_output=True, text=True)
+    assert r.returncode == 0 and r.stdout.strip() == str(FRIDAY.resolve())
+    r = subprocess.run([sys.executable, str(FRIDAY), "path", "no/such/file"], capture_output=True, text=True)
+    assert r.returncode == 1
+    r = subprocess.run([sys.executable, str(FRIDAY), "path", "../outside"], capture_output=True, text=True)
+    assert r.returncode == 1
+
+    r = subprocess.run([sys.executable, str(FRIDAY), "hook", "waiting-clear"],
+                       input="{}", capture_output=True, text=True, cwd=tmp_path)
+    assert r.returncode == 0, r.stderr
+
+
+def test_antigravity_staged_plugin_validates_strict(tmp_path):
+    agy = shutil.which("agy")
+    if not agy:
+        pytest.skip("agy not installed")
+    root = FRIDAY.resolve().parent.parent
+    staged = tmp_path / "friday"
+    shutil.copytree(root / "antigravity", staged)
+    for sk in sorted((root / "skills").iterdir()):
+        if sk.is_dir() and not (staged / "skills" / sk.name).exists():
+            shutil.copytree(sk, staged / "skills" / sk.name)
+    assert not list(staged.rglob("*")) or all(not p.is_symlink() for p in staged.rglob("*"))
+
+    home = tmp_path / "agyhome"
+    home.mkdir()
+    env = {"HOME": str(home), "PATH": f"{Path(agy).parent}:/usr/bin:/bin"}
+    r = subprocess.run([agy, "plugin", "validate", str(staged), "--strict"],
+                       capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    assert "skills 10" in r.stdout and "agents 3" in r.stdout and "hooks 1" in r.stdout
+
+    r = subprocess.run([agy, "plugin", "install", str(staged)], capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stdout + r.stderr
+    r = subprocess.run([agy, "plugin", "list"], capture_output=True, text=True, env=env)
+    assert r.returncode == 0 and "friday" in r.stdout
+    r = subprocess.run([agy, "plugin", "uninstall", "friday"], capture_output=True, text=True, env=env)
+    assert r.returncode == 0, r.stdout + r.stderr
