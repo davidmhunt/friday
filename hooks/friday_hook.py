@@ -1,13 +1,15 @@
 #!/usr/bin/env python3
 """friday's hooks: one script, one subcommand per event. Standard library only.
 
-  pretool      PreToolUse on Bash: deny list, ./run enforcement, no commits on main, hardware gate
+  pretool      PreToolUse on Bash/run_command: deny list, ./run enforcement, no commits on main, hardware gate
   stop         Stop: while a directive is active in this worktree, its Verify: must pass
   session-end  SessionEnd: release this session's hardware leases
   notification Notification: a friday session stopped on a prompt; record it for status and the dash
   waiting-clear PreToolUse/PostToolUse/UserPromptSubmit: the session moved on; drop that record
-  posttool     PostToolUse on Bash: record session approval of a hardware resource; on Write|Edit|MultiEdit: a goal/directive file's own format errors go
-               back to the model (stderr, exit 2); warnings and clean files are silent
+  posttool     PostToolUse on Bash/run_command: record session approval of a hardware resource; on
+               Write|Edit|MultiEdit/write_file|edit_file: a goal/directive file's own format errors go
+               back to the model (stderr+exit 2 on Claude; overwriteResult JSON+exit 0 on Antigravity);
+               warnings and clean files are silent
 
 Every decision is deterministic and explained in its reason, so the agent learns the fix from
 the refusal. Malformed input fails open (no decision): a hook bug must never wedge a session.
@@ -46,12 +48,80 @@ DENY = [
     (r"\b(mkfs(\.\w+)?|dd\s+if=)", "Raw disk writes are not allowed."),
 ]
 
-DECISION_RANK = {"deny": 3, "ask": 2, "allow": 1}
+DECISION_RANK = {"deny": 4, "force_ask": 3, "ask": 2, "allow": 1}
+
+_AGY_KEYS = ("toolCall", "hookEventName", "conversationId", "rootConversationId")
+_AGY_ABORT_TOKENS = ("abort", "cancel", "error", "interrupt", "timeout", "exit", "terminate")
 
 
-def _emit_pretool(decision: str, reason: str) -> None:
+def _is_agy(payload: dict) -> bool:
+    return any(k in payload for k in _AGY_KEYS)
+
+
+def _session_id(payload: dict) -> str:
+    if _is_agy(payload):
+        sid = payload.get("rootConversationId") or payload.get("conversationId") or ""
+        return f"agy:{sid}" if isinstance(sid, str) and sid else ""
+    sid = payload.get("session_id") or ""
+    return sid if isinstance(sid, str) else ""
+
+
+def _cwd(payload: dict) -> Path:
+    c = payload.get("cwd")
+    return Path(c) if isinstance(c, str) and c else Path(".")
+
+
+def _tool_name(payload: dict) -> str:
+    if _is_agy(payload):
+        tc = payload.get("toolCall")
+        name = tc.get("name") if isinstance(tc, dict) else ""
+        return name if isinstance(name, str) else ""
+    name = payload.get("tool_name") or ""
+    return name if isinstance(name, str) else ""
+
+
+def _tool_args(payload: dict) -> dict:
+    if _is_agy(payload):
+        tc = payload.get("toolCall")
+        raw = tc.get("args") if isinstance(tc, dict) else None
+    else:
+        raw = payload.get("tool_input")
+    return raw if isinstance(raw, dict) else {}
+
+
+def _tool_cmd(payload: dict) -> str:
+    val = _tool_args(payload).get("CommandLine" if _is_agy(payload) else "command")
+    return val if isinstance(val, str) else ""
+
+
+def _tool_path(payload: dict) -> str:
+    val = _tool_args(payload).get("Path" if _is_agy(payload) else "file_path")
+    return val if isinstance(val, str) else ""
+
+
+def _is_shell_tool(payload: dict) -> bool:
+    return _tool_name(payload) in ("Bash", "run_command")
+
+
+def _is_edit_tool(payload: dict) -> bool:
+    return _tool_name(payload) in ("Write", "Edit", "MultiEdit", "write_file", "edit_file")
+
+
+def _is_agy_abort(payload: dict) -> bool:
+    reason = payload.get("terminationReason")
+    if not isinstance(reason, str) or not reason:
+        return False
+    low = reason.lower()
+    return any(tok in low for tok in _AGY_ABORT_TOKENS)
+
+
+def _emit_pretool(decision: str, reason: str, agy: bool = False) -> None:
+    if agy:
+        print(json.dumps({"decision": decision, "reason": reason}))
+        return
+    claude_decision = "ask" if decision == "force_ask" else decision
     print(json.dumps({"hookSpecificOutput": {"hookEventName": "PreToolUse",
-                                             "permissionDecision": decision,
+                                             "permissionDecision": claude_decision,
                                              "permissionDecisionReason": reason}}))
 
 
@@ -279,13 +349,13 @@ def _session_approved(cfg: dict, resource: str) -> bool:
 
 
 def record_session_approval(payload: dict) -> None:
-    """PostToolUse on Bash: the command ran, so the user allowed it. For each `session` resource it
-    matched whose lease this session holds, mark the lease approved (it ends with the lease)."""
-    session = payload.get("session_id") or ""
-    cmd = (payload.get("tool_input") or {}).get("command") or ""
+    """PostToolUse on Bash/run_command: the command ran, so the user allowed it. For each `session`
+    resource it matched whose lease this session holds, mark the lease approved (it ends with the lease)."""
+    session = _session_id(payload)
+    cmd = _tool_cmd(payload)
     if not session or not cmd:
         return
-    cfg = fc.load_config(fc.repo_root(Path(payload.get("cwd") or ".")))
+    cfg = fc.load_config(fc.repo_root(_cwd(payload)))
     for resource, patterns in (cfg.get("hardware") or {}).items():
         if not _session_approved(cfg, resource) or not any(re.search(p, cmd) for p in patterns):
             continue
@@ -590,10 +660,10 @@ def check_push(cmd: str, cwd: Path) -> str | None:
 
 
 def pretool(payload: dict) -> None:
-    if payload.get("tool_name") != "Bash":
+    if not _is_shell_tool(payload):
         return
-    cmd = (payload.get("tool_input") or {}).get("command") or ""
-    cwd = Path(payload.get("cwd") or ".")
+    cmd = _tool_cmd(payload)
+    cwd = _cwd(payload)
     root = fc.repo_root(cwd)
     cfg = fc.load_config(root)
     results: list[tuple[str, str]] = []
@@ -610,7 +680,7 @@ def pretool(payload: dict) -> None:
     if (r := check_commit(cmd, cwd)):
         results.append(r)
     pre = None if any(d == "deny" for d, _ in results) else check_preapproved(cmd, cwd)
-    if not any(d == "deny" for d, _ in results) and (r := check_hardware(cmd, cfg, payload.get("session_id", ""))):
+    if not any(d == "deny" for d, _ in results) and (r := check_hardware(cmd, cfg, _session_id(payload))):
         results.append(("allow", f"{pre[1]}. {r[1]}") if pre and pre[0] == "allow" and r[0] == "ask" else r)
     # The not-pre-approved ask is only a fall-through: it never turns an allow (a session-approved
     # hardware resource) into an ask.
@@ -618,27 +688,47 @@ def pretool(payload: dict) -> None:
         results.append(pre)
     if results:
         decision = max(results, key=lambda r: DECISION_RANK[r[0]])[0]
-        _emit_pretool(decision, " ".join(r for d, r in results if d == decision))
+        reason = " ".join(r for d, r in results if d == decision)
+        agy = _is_agy(payload)
+        if agy and decision in ("ask", "force_ask"):
+            _write_waiting(payload, reason, kind="permission_prompt")
+        _emit_pretool(decision, reason, agy=agy)
 
 
 # ------------------------------------------------------------------ stop gate
 MAX_STOP_BLOCKS = 3
 
 
+def _emit_stop_allow(agy: bool, system_message: str | None = None) -> None:
+    if agy:
+        print(json.dumps({"decision": "allow"}))
+    elif system_message:
+        print(json.dumps({"systemMessage": system_message}))
+
+
 def stop(payload: dict) -> None:
     waiting_clear(payload)
-    cwd = Path(payload.get("cwd") or ".")
+    agy = _is_agy(payload)
+    if agy and _is_agy_abort(payload):
+        if sid := _session_id(payload):
+            fc.release_leases(session=sid)
+        _emit_stop_allow(agy)
+        return
+    cwd = _cwd(payload)
     marker = fc.read_marker(cwd)
     if not marker or not marker.get("gate", True):
+        _emit_stop_allow(agy)
         return
     if payload.get("background_tasks"):        # a workflow or job is still running: not done yet
+        _emit_stop_allow(agy)
         return
     root = fc.repo_root(cwd)
     d = fc.read_directive(root, marker["id"]) if root else None
     if not d or not d.get("verify"):
+        _emit_stop_allow(agy)
         return
     if d["verify"].strip().lower() == "none":
-        print(json.dumps({"systemMessage": f"friday: Verify for {marker['id']} is none, not run."}))
+        _emit_stop_allow(agy, f"friday: Verify for {marker['id']} is none, not run.")
         return
     counter = fc.git_dir(cwd) / "friday-stop-blocks"
     try:
@@ -648,23 +738,24 @@ def stop(payload: dict) -> None:
         ok, tail = False, "Verify timed out after 30 min."
     if ok:
         counter.unlink(missing_ok=True)
+        _emit_stop_allow(agy)
         return
     n = int(counter.read_text()) + 1 if counter.exists() else 1
     if n > MAX_STOP_BLOCKS:
         counter.unlink(missing_ok=True)
-        print(json.dumps({"systemMessage": f"friday: Verify for {marker['id']} still fails after "
-                                           f"{MAX_STOP_BLOCKS} attempts; stopping for the user."}))
+        _emit_stop_allow(agy, f"friday: Verify for {marker['id']} still fails after "
+                              f"{MAX_STOP_BLOCKS} attempts; stopping for the user.")
         return
     counter.write_text(str(n))
-    print(json.dumps({"decision": "block",
-                      "reason": (f"Directive {marker['id']} is not done: its Verify command "
-                                 f"`{d['verify']}` fails (attempt {n}/{MAX_STOP_BLOCKS}). Fix the root "
-                                 f"cause, or run `friday finish {marker['id']} --blocked \"<why>\"` if it "
-                                 f"needs the user. Output tail:\n{tail}")}))
+    reason = (f"Directive {marker['id']} is not done: its Verify command "
+              f"`{d['verify']}` fails (attempt {n}/{MAX_STOP_BLOCKS}). Fix the root "
+              f"cause, or run `friday finish {marker['id']} --blocked \"<why>\"` if it "
+              f"needs the user. Output tail:\n{tail}")
+    print(json.dumps({"decision": "continue" if agy else "block", "reason": reason}))
 
 
 def session_end(payload: dict) -> None:
-    fc.release_leases(session=payload.get("session_id") or None)
+    fc.release_leases(session=_session_id(payload) or None)
 
 
 # ------------------------------------------------------------------ waiting on a prompt
@@ -695,21 +786,15 @@ def _tmux_session() -> str:
         return ""
 
 
-def notification(payload: dict) -> None:
-    """Record that this session is waiting on the user, then push a fresh snapshot (detached,
-    bounded: the session never waits on it). Idle and informational notices are not prompts."""
-    kind = payload.get("notification_type") or ""
-    if kind in ("idle_prompt", "auth_success", "auth_storage_failure", "elicitation_complete",
-                "elicitation_response", "agent_completed", "plugin_notification") or kind.startswith("quota_"):
-        return
-    ident = _waiting_identity(Path(payload.get("cwd") or "."))
+def _write_waiting(payload: dict, message: str, kind: str) -> None:
+    ident = _waiting_identity(_cwd(payload))
     if not ident:
         return
     goal, did = ident
     d = fc.waiting_dir()
     d.mkdir(parents=True, exist_ok=True)
-    rec = {"goal": goal, "directive": did, "message": str(payload.get("message") or ""), "kind": kind,
-           "tmux_session": _tmux_session() or f"friday-{goal}", "session_id": payload.get("session_id", ""),
+    rec = {"goal": goal, "directive": did, "message": message, "kind": kind,
+           "tmux_session": _tmux_session() or f"friday-{goal}", "session_id": _session_id(payload),
            "time": time.time()}
     tmp = d / f".{goal}.json.tmp"
     tmp.write_text(json.dumps(rec))
@@ -724,12 +809,22 @@ def notification(payload: dict) -> None:
         pass
 
 
+def notification(payload: dict) -> None:
+    """Record that this session is waiting on the user, then push a fresh snapshot (detached,
+    bounded: the session never waits on it). Idle and informational notices are not prompts."""
+    kind = payload.get("notification_type") or ""
+    if kind in ("idle_prompt", "auth_success", "auth_storage_failure", "elicitation_complete",
+                "elicitation_response", "agent_completed", "plugin_notification") or kind.startswith("quota_"):
+        return
+    _write_waiting(payload, str(payload.get("message") or ""), kind)
+
+
 def waiting_clear(payload: dict) -> None:
     """The session moved on (a tool call, a prompt, a stop): remove its waiting record if any."""
     d = fc.waiting_dir()
     if not d.is_dir() or not any(d.glob("*.json")):
         return                                   # the common case costs one directory listing
-    sid = payload.get("session_id") or ""
+    sid = _session_id(payload)
     for p in d.glob("*.json"):
         try:
             rec = json.loads(p.read_text())
@@ -737,7 +832,7 @@ def waiting_clear(payload: dict) -> None:
             continue
         if sid and rec.get("session_id") == sid:
             p.unlink(missing_ok=True)
-    ident = _waiting_identity(Path(payload.get("cwd") or "."))
+    ident = _waiting_identity(_cwd(payload))
     if ident:
         (d / f"{ident[0]}.json").unlink(missing_ok=True)
 
@@ -745,11 +840,12 @@ def waiting_clear(payload: dict) -> None:
 # ------------------------------------------------------------------ posttool
 def posttool(payload: dict) -> int:
     """Validate one edited goal/directive file (no cross-checks). Returns the exit code."""
-    if payload.get("tool_name") == "Bash":
+    waiting_clear(payload)
+    if _is_shell_tool(payload):
         record_session_approval(payload)
         return 0
-    fp = (payload.get("tool_input") or {}).get("file_path")
-    if payload.get("tool_name") not in ("Write", "Edit", "MultiEdit") or not fp:
+    fp = _tool_path(payload)
+    if not _is_edit_tool(payload) or not fp:
         return 0
     path = Path(fp)
     if path.suffix != ".md" or path.name in ("README.md", "TEMPLATE.md") or not path.is_file():
@@ -764,7 +860,11 @@ def posttool(payload: dict) -> int:
     errors = [i for i in validate(path.stem, path.read_text()) if i.level == "error"]
     if not errors:
         return 0
-    print("\n".join(str(i) for i in errors), file=sys.stderr)
+    msg = "\n".join(str(i) for i in errors)
+    if _is_agy(payload):
+        print(json.dumps({"overwriteResult": "File written, but friday format validation failed:\n" + msg}))
+        return 0
+    print(msg, file=sys.stderr)
     return 2
 
 
@@ -772,6 +872,8 @@ def main() -> int:
     try:
         payload = json.load(sys.stdin)
     except ValueError:
+        return 0
+    if not isinstance(payload, dict):
         return 0
     try:
         if sys.argv[1] == "posttool":
