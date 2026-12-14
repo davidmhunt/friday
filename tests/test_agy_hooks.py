@@ -373,6 +373,28 @@ def test_agy_stop_gate_allows_on_pass_none_or_abort(tmp_path, verify, reason):
 
 
 # ------------------------------------------------------------------ Agy waiting markers
+def _run_agy_hooks_for_event(event_name, payload, tmp_path):
+    """Simulate agy running every matching handler in antigravity/hooks.json without short-circuiting."""
+    spec = json.loads((ROOT / "antigravity" / "hooks.json").read_text())["friday"]
+    entries = spec.get(event_name, [])
+    tool = (payload.get("toolCall") or {}).get("name", "") if isinstance(payload, dict) else ""
+    results = []
+    for entry in entries:
+        if "hooks" in entry:
+            matcher = entry.get("matcher", "*")
+            matched = matcher == "*" or tool in matcher.split("|")
+            if not matched:
+                continue
+            hooks_list = entry["hooks"]
+        else:
+            hooks_list = [entry]
+        for h in hooks_list:
+            cmd = h["command"].split()
+            assert cmd[:2] == ["friday", "hook"], f"unexpected command: {h['command']}"
+            results.append(_run_hook(cmd[2], payload, tmp_path))
+    return results
+
+
 def test_agy_waiting_marker_written_on_ask_and_cleared(tmp_path):
     repo = tmp_path / "wrepo"
     (repo / ".claude").mkdir(parents=True)
@@ -387,33 +409,48 @@ def test_agy_waiting_marker_written_on_ask_and_cleared(tmp_path):
     waiting_file = tmp_path / "state" / "friday" / "waiting" / "agy.json"
 
     # deny does not write a waiting marker
-    _run_hook("pretool", _agy_pretool_payload(repo, "sudo ls", root_id="r-wait"), tmp_path)
+    _run_agy_hooks_for_event("PreToolUse", _agy_pretool_payload(repo, "sudo ls", root_id="r-wait"), tmp_path)
     assert not waiting_file.exists()
 
-    # ask writes waiting/<goal>.json with session_id="agy:<root>"
-    r = _run_hook("pretool", _agy_pretool_payload(repo, "flash it", root_id="r-wait"), tmp_path)
-    assert json.loads(r.stdout)["decision"] == "ask"
+    # ask writes waiting/<goal>.json and it survives ALL matching PreToolUse hooks in antigravity/hooks.json
+    res = _run_agy_hooks_for_event("PreToolUse", _agy_pretool_payload(repo, "flash it", root_id="r-wait"), tmp_path)
+    assert any(r.stdout.strip() and json.loads(r.stdout)["decision"] == "ask" for r in res)
     assert waiting_file.exists()
     rec = json.loads(waiting_file.read_text())
     assert rec["goal"] == "agy" and rec["directive"] == "agy-01"
     assert rec["session_id"] == "agy:r-wait" and rec["kind"] == "permission_prompt"
     assert "Hardware `radar`" in rec["message"]
 
-    # waiting-clear removes it
-    _run_hook("waiting-clear", _agy_pretool_payload(repo, "echo hi", root_id="r-wait"), tmp_path)
+    # non-asking run_command PreToolUse clears it
+    _run_agy_hooks_for_event("PreToolUse", _agy_pretool_payload(repo, "echo hi", root_id="r-wait"), tmp_path)
     assert not waiting_file.exists()
 
-    # posttool also removes it
-    _run_hook("pretool", _agy_pretool_payload(repo, "flash it", root_id="r-wait"), tmp_path)
+    # non-shell PreToolUse (e.g. read_file) clears it silently
+    _run_agy_hooks_for_event("PreToolUse", _agy_pretool_payload(repo, "flash it", root_id="r-wait"), tmp_path)
     assert waiting_file.exists()
-    _run_hook("posttool", _agy_posttool_payload(repo, "flash it", root_id="r-wait"), tmp_path)
+    res = _run_agy_hooks_for_event(
+        "PreToolUse", _agy_pretool_payload(repo, str(repo / "a.py"), root_id="r-wait", tool="read_file"), tmp_path
+    )
+    assert all(r.returncode == 0 and r.stdout == "" for r in res)
     assert not waiting_file.exists()
 
-    # stop also removes it
-    _run_hook("pretool", _agy_pretool_payload(repo, "flash it", root_id="r-wait"), tmp_path)
+    # denied run_command PreToolUse clears a prior waiting marker
+    _run_agy_hooks_for_event("PreToolUse", _agy_pretool_payload(repo, "flash it", root_id="r-wait"), tmp_path)
     assert waiting_file.exists()
-    _run_hook("stop", {"hookEventName": "Stop", "rootConversationId": "r-wait",
-                       "terminationReason": "NO_TOOL_CALL", "cwd": str(repo)}, tmp_path)
+    _run_agy_hooks_for_event("PreToolUse", _agy_pretool_payload(repo, "sudo ls", root_id="r-wait"), tmp_path)
+    assert not waiting_file.exists()
+
+    # PostToolUse also removes it
+    _run_agy_hooks_for_event("PreToolUse", _agy_pretool_payload(repo, "flash it", root_id="r-wait"), tmp_path)
+    assert waiting_file.exists()
+    _run_agy_hooks_for_event("PostToolUse", _agy_posttool_payload(repo, "flash it", root_id="r-wait"), tmp_path)
+    assert not waiting_file.exists()
+
+    # Stop also removes it
+    _run_agy_hooks_for_event("PreToolUse", _agy_pretool_payload(repo, "flash it", root_id="r-wait"), tmp_path)
+    assert waiting_file.exists()
+    _run_agy_hooks_for_event("Stop", {"hookEventName": "Stop", "rootConversationId": "r-wait",
+                                      "terminationReason": "NO_TOOL_CALL", "cwd": str(repo)}, tmp_path)
     assert not waiting_file.exists()
 
 

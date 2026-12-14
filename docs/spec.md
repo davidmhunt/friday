@@ -476,7 +476,8 @@ beats `allow`.
 **Antigravity hook parity.** `hooks/friday_hook.py` auto-detects Antigravity camelCase payloads
 (`toolCall`, `hookEventName`, `conversationId`, `rootConversationId`): `PreToolUse` on `run_command`
 emits `allow`, `deny`, `ask`, or `force_ask` JSON and writes `waiting/<goal>.json` on `ask`/`force_ask`
-(cleared by `waiting-clear` on `PostToolUse`/`PreToolUse`/`Stop`); `PostToolUse` on `write_file` /
+(cleared by `pretool` on non-asking `PreToolUse` calls and by `waiting-clear` on `PostToolUse`/`Stop`);
+`PostToolUse` on `write_file` /
 `edit_file` returns format errors via `overwriteResult` (exit 0); and `Stop` emits `continue` on
 Verify failure (up to 3 times) or `allow` on pass, `Verify: none`, or user abort (releasing the
 session's hardware leases on terminal abort).

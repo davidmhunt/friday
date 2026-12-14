@@ -660,7 +660,10 @@ def check_push(cmd: str, cwd: Path) -> str | None:
 
 
 def pretool(payload: dict) -> None:
+    agy = _is_agy(payload)
     if not _is_shell_tool(payload):
+        if agy:
+            waiting_clear(payload)
         return
     cmd = _tool_cmd(payload)
     cwd = _cwd(payload)
@@ -689,10 +692,14 @@ def pretool(payload: dict) -> None:
     if results:
         decision = max(results, key=lambda r: DECISION_RANK[r[0]])[0]
         reason = " ".join(r for d, r in results if d == decision)
-        agy = _is_agy(payload)
-        if agy and decision in ("ask", "force_ask"):
-            _write_waiting(payload, reason, kind="permission_prompt")
+        if agy:
+            if decision in ("ask", "force_ask"):
+                _write_waiting(payload, reason, kind="permission_prompt")
+            else:
+                waiting_clear(payload)
         _emit_pretool(decision, reason, agy=agy)
+    elif agy:
+        waiting_clear(payload)
 
 
 # ------------------------------------------------------------------ stop gate

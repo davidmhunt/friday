@@ -2,22 +2,12 @@
   "friday": {
     "PreToolUse": [
       {
-        "matcher": "run_command",
+        "matcher": "*",
         "hooks": [
           {
             "type": "command",
             "command": "friday hook pretool",
             "timeout": 20
-          }
-        ]
-      },
-      {
-        "matcher": "*",
-        "hooks": [
-          {
-            "type": "command",
-            "command": "friday hook waiting-clear",
-            "timeout": 10
           }
         ]
       }
