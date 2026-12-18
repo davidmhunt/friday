@@ -2245,9 +2245,11 @@ def cmd_parse(a) -> int:
             gd.append({"id": x["id"],
                        "status": fc.parse_directive_full(dp.read_text())["status"] if dp.is_file() else None})
         ids = [x["id"] for x in gd]
+        rc = fc.reviewer_config(root)
         out = {"id": d["id"], "title": d["title"], "status": d["status"], "goal": d["goal"],
                "base": g["base"] if g else None, "node": d["node"], "deliverable": d["deliverable"],
                "land": d["land"], "accept": d["accept"], "review": d["review"] or [],
+               "reviewer_count": rc["reviewer_count"], "reviewer_focus": rc["reviewer_focus"],
                "rules": fc.merged_rules(root, g["rules"] if g else [], d["rules"]), "verify": d["verify"], "hardware": d["hardware"],
                "steps": [{"n": s["n"], "text": s["text"], "heavy": s["heavy"]} for s in d["steps"]],
                "acceptance": d["acceptance"] or [], "goal_directives": gd,
