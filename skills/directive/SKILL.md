@@ -164,9 +164,12 @@ must name this goal.
   appends `Accepted by user: <date> <note>` and sets `done` (or `blocked: <reason>`) in one commit on
   the goal branch. It exits 8, changing nothing, while tracked files are uncommitted (it prints the
   `git commit -am` to run first). `friday land --goal` exits 7 naming directives still awaiting review.
-- A directive adds exactly one bookkeeping commit: the finish record. Steps commit only when they
-  changed tracked files (code, docs, data, configs); a step that only reproduces, measures or
-  inspects appends findings to the untracked `runs/<id>/notes.md` and commits nothing.
+- A directive adds exactly one bookkeeping commit: the finish record. Each step commits with
+  subject `<id> step N: <summary>` and last line `Directive: <id>` (used for auto-resume on rerun;
+  see `docs/spec.md` section 8). A check-only step (reproduces, measures or inspects without
+  changing tracked files) appends findings to the untracked `runs/<id>/notes.md` (plain lines or
+  `- ` bullets, never `#` headings) and may record completion with `git commit --allow-empty`
+  using the same subject and `Directive: <id>` trailer.
 - Directives run in listed order; `friday start <id>` refuses one while an earlier directive of its
   goal is not done.
 - Work happens on the goal branch `friday/<goal>` (created from the goal's Base). A directive with

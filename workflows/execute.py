@@ -3,14 +3,17 @@
 State-machine parity with `workflows/execute.js`:
   1. Prepare: `friday start <id> --no-gate` first (goal branch, order, Base merge),
      optional `FRIDAY_DISPATCHED_FROM` note, `git rev-parse HEAD`, then `friday parse <id> --json`.
-  2. Implement: one implementer per step (`model="pro"` for `[heavy]`).
+  2. Implement: inspect `friday commits <id> --json` (or `--from-step N`) to skip committed steps,
+     then one implementer per remaining step (`model="pro"` for `[heavy]`).
   3. Verify: foreground `subprocess.run` with 600s timeout (skipped for `Deliverable: external`);
      0 fix rounds on timeout/denial/non-run; up to MAX_FIX_ROUNDS / MAX_SAME_FAILURE fix cycles.
-  4. Review: read-only verifier (`type_name="research"`, `model="pro"`) + at most 1 fix round.
+  4. Review: `reviewer_count` read-only verifiers (`type_name="research"`, `model="pro"`) in parallel
+     with optional `reviewer_focus` + at most 1 fix round and parallel second review.
   5. Land: `friday finish`, then `Land: none | pr | goal` (including `Accept: user` & `Land: push`).
 """
 from __future__ import annotations
 
+import asyncio
 import datetime
 import json
 import os
@@ -113,6 +116,90 @@ def rule_gap(rules: Any) -> str:
     if isinstance(rules, list) and any(str(x).strip() for x in rules):
         return "\nA broken rule is a gap: report each one with the evidence."
     return ""
+
+
+def parse_args(raw: Any) -> tuple[str, int | None]:
+    """Parse directive id and optional --from-step N from dict or string args."""
+    did = ""
+    from_step_raw: Any = None
+
+    def parse_string(text: Any) -> None:
+        nonlocal did, from_step_raw
+        tokens = str(text or "").strip().split()
+        i = 0
+        while i < len(tokens):
+            tok = tokens[i]
+            if tok == "--from-step":
+                if i + 1 >= len(tokens):
+                    raise ValueError("--from-step requires a positive integer")
+                i += 1
+                from_step_raw = tokens[i]
+            elif tok.startswith("--from-step="):
+                from_step_raw = tok[len("--from-step="):]
+            elif tok.startswith("-"):
+                raise ValueError(f"unknown option: {tok}")
+            elif not did:
+                did = tok
+            else:
+                raise ValueError(
+                    "usage: /friday:execute <directive id> [--from-step N], e.g. /friday:execute core-03"
+                )
+            i += 1
+
+    if isinstance(raw, dict):
+        raw_id = str(raw.get("id") or "").strip()
+        for key in ("from_step", "fromStep", "from-step"):
+            if key in raw and raw[key] is not None and raw[key] != "":
+                from_step_raw = raw[key]
+                break
+        if from_step_raw is None and re.search(r"\s", raw_id):
+            parse_string(raw_id)
+        else:
+            did = raw_id
+    else:
+        parse_string(raw)
+
+    if not ID_RE.match(did):
+        raise ValueError(
+            "usage: /friday:execute <directive id> [--from-step N], e.g. /friday:execute core-03"
+        )
+
+    from_step: int | None = None
+    if from_step_raw is not None:
+        if isinstance(from_step_raw, bool):
+            raise ValueError(f"invalid --from-step value: {from_step_raw}")
+        s = str(from_step_raw).strip()
+        if not re.match(r"^[1-9]\d*$", s):
+            raise ValueError(
+                f"invalid --from-step value: {from_step_raw} (expected an integer >= 1)"
+            )
+        from_step = int(s)
+
+    return did, from_step
+
+
+def committed_step_shas(commits: Any, directive_id: str) -> dict[int, list[str]]:
+    """Map step number -> commit SHAs from `friday commits <id> --json` entries whose subject
+    contains `<id> step N` (word-bounded so `step 1` does not match `step 10`)."""
+    result: dict[int, list[str]] = {}
+    if not directive_id or not isinstance(commits, list):
+        return result
+    esc = re.escape(directive_id)
+    pat = re.compile(rf"(?<![A-Za-z0-9_-]){esc}\s+[Ss][Tt][Ee][Pp]\s+(\d+)\b")
+    for item in commits:
+        if isinstance(item, dict):
+            subject = str(item.get("subject") or "")
+            sha = str(item.get("sha") or "")
+        else:
+            subject = str(item or "")
+            sha = ""
+        for m in pat.finditer(subject):
+            n = int(m.group(1))
+            if n >= 1:
+                shas = result.setdefault(n, [])
+                if sha:
+                    shas.append(sha)
+    return result
 
 
 def all_gaps(review: Any) -> list[dict[str, Any]]:
@@ -234,10 +321,7 @@ async def execute(
     env: dict[str, str] | None = None,
 ) -> str:
     """Execute one approved friday directive end-to-end."""
-    raw_id = raw_args.get("id", "") if isinstance(raw_args, dict) else (raw_args or "")
-    did = str(raw_id).strip()
-    if not ID_RE.match(did):
-        raise ValueError("usage: /friday:execute <directive id>, e.g. /friday:execute core-03")
+    did, from_step = parse_args(raw_args)
 
     friday_argv = list(friday_cmd) if friday_cmd else ["friday"]
     env_map = os.environ if env is None else env
@@ -337,34 +421,65 @@ async def execute(
         return await block(f'Status is "{status}", not approved')
 
     steps = d.get("steps") or []
+    if from_step is not None and (from_step < 1 or from_step > len(steps)):
+        raise ValueError(
+            f"--from-step {from_step} is out of range (directive {did} has {len(steps)} step(s))"
+        )
     step_summary = " | ".join(f"{s['n']}. {str(s['text'])[:60]}" for s in steps)
     log_fn(f"{did}: {step_summary}")
 
     # ---------------------------------------------------------------- implement
     phase_fn("Implement")
+    committed_steps: dict[int, list[str]] = {}
+    if from_step is None:
+        commits_res = run_cli([*friday_argv, "commits", did, "--json"], cwd=cwd)
+        if commits_res and commits_res.get("exit_code") == 0:
+            try:
+                cdata = json.loads(commits_res.get("stdout", ""))
+                committed_steps = committed_step_shas(
+                    cdata.get("commits") if isinstance(cdata, dict) else None,
+                    did,
+                )
+            except (ValueError, TypeError):
+                log_fn(f"{did}: could not parse friday commits --json output; running all steps")
+        elif commits_res and commits_res.get("exit_code") != 3:
+            log_fn(f"{did}: friday commits --json exited {commits_res.get('exit_code')}; running all steps")
+
     work_branch = f"friday/{did}" if d.get("land") == "pr" else f"friday/{d.get('goal')}"
     for s in steps:
+        step_n = s["n"]
+        if from_step is not None:
+            if step_n < from_step:
+                log_fn(f"{did}: skipping step {step_n}/{len(steps)} (--from-step {from_step})")
+                continue
+        elif step_n in committed_steps:
+            shas = committed_steps[step_n]
+            sha_label = ", ".join(x[:8] for x in shas) or "commit"
+            log_fn(f"{did}: skipping step {step_n}/{len(steps)} (already committed: {sha_label})")
+            continue
         heavy = bool(s.get("heavy"))
-        role = f"step {s['n']}/{len(steps)}{' [heavy]' if heavy else ''}"
+        role = f"step {step_n}/{len(steps)}{' [heavy]' if heavy else ''}"
         prompt = (
-            f"Implement step {s['n']} of friday directive {did} ({directive}) on branch {work_branch}.\n\n"
-            f"Step {s['n']}: {s['text']}\n\n"
+            f"Implement step {step_n} of friday directive {did} ({directive}) on branch {work_branch}.\n\n"
+            f"Step {step_n}: {s['text']}\n\n"
             f"Read the whole directive first (goal, out of scope). Earlier steps are already committed. "
-            f"Prove the step with a focused check. Commit only if you changed tracked files "
-            f"(last line `Directive: {did}`); if the step only reproduces, measures or inspects, "
-            f"append your findings to `runs/{did}/notes.md` (plain lines or `- ` bullets, never `#` headings) "
-            f"and do not commit.{rules_block(d.get('rules'))}"
+            f"Prove the step with a focused check. Commit your work with subject `{did} step {step_n}: <summary>` "
+            f"and last line `Directive: {did}`. If the step only reproduces, measures or inspects "
+            f"(no tracked file changes), append your findings to `runs/{did}/notes.md` "
+            f"(plain lines or `- ` bullets, never `#` headings) and you may record completion with "
+            f"`git commit --allow-empty` using the same subject and `Directive: {did}` trailer."
+            f"{rules_block(d.get('rules'))}"
         )
         opts: dict[str, Any] = {"schema": STEP, "role": role, "type_name": "self"}
         if heavy:
             opts["model"] = "pro"
         r = await agent_fn(prompt, **opts)
         if not r:
-            return await block(f"step {s['n']} agent did not return")
+            return await block(f"step {step_n} agent did not return")
         if r.get("status") == "needs_user":
-            return await block(f"step {s['n']}: {r.get('question', '')}")
+            return await block(f"step {step_n}: {r.get('question', '')}")
         if r.get("status") == "failed":
-            return await block(f"step {s['n']} failed: {r.get('summary', '')}")
+            return await block(f"step {step_n} failed: {r.get('summary', '')}")
 
     # ---------------------------------------------------------------- verify + review
     phase_fn("Verify")
@@ -388,6 +503,41 @@ async def execute(
     verify_note = "Verify was skipped (Deliverable external)." if external else "Its Verify command already passes."
 
     phase_fn("Review")
+    raw_rc = d.get("reviewer_count")
+    reviewer_count = (
+        raw_rc if isinstance(raw_rc, int) and not isinstance(raw_rc, bool) and raw_rc >= 1 else 1
+    )
+    raw_rf = d.get("reviewer_focus")
+    reviewer_focus = [str(x or "").strip() for x in raw_rf] if isinstance(raw_rf, list) else []
+
+    def verifier_role(idx: int, round_num: int) -> str:
+        base = "verifier" if reviewer_count == 1 else f"verifier {idx + 1}/{reviewer_count}"
+        return base if round_num == 1 else f"{base} (2nd)"
+
+    def focus_line(idx: int) -> str:
+        if idx < len(reviewer_focus) and reviewer_focus[idx]:
+            return f"\n\nFocus area for your review: {reviewer_focus[idx]}"
+        return ""
+
+    async def run_review_round(base_prompt: str, round_num: int) -> list[dict[str, Any]]:
+        reviews = await asyncio.gather(
+            *(
+                agent_fn(
+                    f"{base_prompt}{focus_line(i)}",
+                    schema=REVIEW,
+                    role=verifier_role(i, round_num),
+                    type_name="research",
+                    model="pro",
+                )
+                for i in range(reviewer_count)
+            )
+        )
+        merged: list[dict[str, Any]] = []
+        for rev in reviews:
+            if rev:
+                merged.extend(all_gaps(rev))
+        return merged
+
     review_prompt = (
         f"Review friday directive {did}: read {directive}, then the change. "
         f"Run `friday commits {did}` (alone: {ALONE}) and review each commit it lists with `git show <sha>` "
@@ -398,16 +548,9 @@ async def execute(
         f"Report only gaps that affect correctness or the directive's stated requirements.\n\n"
         f"{accept_text}{rules_block(d.get('rules'))}{rule_gap(d.get('rules'))}"
     )
-    review = await agent_fn(
-        review_prompt,
-        schema=REVIEW,
-        role="verifier",
-        type_name="research",
-        model="pro",
-    )
+    first_gaps = await run_review_round(review_prompt, 1)
     review_verdict = "no gaps"
-    first_gaps = all_gaps(review)
-    if review and first_gaps:
+    if first_gaps:
         gap_list = "\n".join(
             f"{i + 1}. {g['where']}: {g['problem']} (evidence: {g['evidence']})"
             for i, g in enumerate(first_gaps)
@@ -435,15 +578,8 @@ async def execute(
             f"Report only gaps that still affect correctness or the stated requirements.\n\n"
             f"{accept_text}{rules_block(d.get('rules'))}{rule_gap(d.get('rules'))}"
         )
-        review2 = await agent_fn(
-            second_review_prompt,
-            schema=REVIEW,
-            role="verifier (2nd)",
-            type_name="research",
-            model="pro",
-        )
-        second_gaps = all_gaps(review2)
-        if review2 and second_gaps:
+        second_gaps = await run_review_round(second_review_prompt, 2)
+        if second_gaps:
             summary = "; ".join(f"{g['where']}: {g['problem']}" for g in second_gaps)
             return await block(f"review gaps remain: {summary}")
         review_verdict = f"gaps fixed in second review: {gap_list.replace(chr(10), ' ')}"

@@ -174,6 +174,33 @@ def directive_commits(root: Path | str, did: str) -> dict:
     return {"base": base, "commits": commits, "untracked": untracked, "plan": plan}
 
 
+def committed_step_numbers(commits: list | tuple, directive_id: str) -> set[int]:
+    """Step numbers parsed from commit subjects matching `<directive_id> step N`
+    (word-bounded so `step 1` does not match `step 10`, case-insensitive on `step`).
+    Accepts `(sha, subject)` pairs (as returned by `directive_commits()`),
+    `{"subject": ...}` dicts (as emitted by `friday commits --json`), or subject strings."""
+    if not directive_id:
+        return set()
+    pat = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(directive_id)}\s+(?i:step)\s+(\d+)\b")
+    steps: set[int] = set()
+    for item in commits:
+        if isinstance(item, dict):
+            subject = item.get("subject", "")
+        elif isinstance(item, (tuple, list)):
+            subject = item[1] if len(item) >= 2 else (item[0] if item else "")
+        elif isinstance(item, str):
+            subject = item
+        else:
+            continue
+        if not isinstance(subject, str):
+            continue
+        for m in pat.finditer(subject):
+            n = int(m.group(1))
+            if n >= 1:
+                steps.add(n)
+    return steps
+
+
 # ---------------------------------------------------------------- config
 def config_path(root: Path | None) -> Path | None:
     """The repo's friday config file: `.claude/friday.json` first, else `.agents/friday.json`, else None."""
@@ -214,6 +241,27 @@ def load_config(root: Path | None) -> dict:
 
 APPROVAL_MODES = ("command", "session")
 FORGE_KINDS = ("github", "gitlab", "none")
+
+
+def _valid_reviewer_count(v: object) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 1
+
+
+def reviewer_config(root: Path | None) -> dict:
+    """Effective reviewer settings from `.claude/friday.json` (or `.agents/friday.json`):
+    {"reviewer_count": int, "reviewer_focus": list[str]}, falling back to defaults (1, [])
+    when absent or invalid."""
+    cfg = load_config(root)
+    raw_rc = cfg.get("reviewer_count")
+    rc = raw_rc if _valid_reviewer_count(raw_rc) else 1
+    raw_rf = cfg.get("reviewer_focus")
+    if (isinstance(raw_rf, list)
+            and all(isinstance(x, str) and x.strip() for x in raw_rf)
+            and len(raw_rf) <= rc):
+        rf = [x.strip() for x in raw_rf]
+    else:
+        rf = []
+    return {"reviewer_count": rc, "reviewer_focus": rf}
 
 
 def parse_remote(url: str) -> tuple[str, str] | None:
@@ -310,7 +358,8 @@ def _verbless_hardware_warnings(cfg: dict, rel: str) -> list[Issue]:
 def config_issues(root: Path | None) -> list[Issue]:
     """Errors for a bad config in `.claude/friday.json` (or `.agents/friday.json`): bad
     `hardware_approval` (a value other than `command` or `session`, or a resource not in
-    `hardware`), `bash_file_io`, `forge`, `rules`, or verbless hardware patterns."""
+    `hardware`), `bash_file_io`, `forge`, `rules`, `reviewer_count`, `reviewer_focus`, or
+    verbless hardware patterns."""
     if root is None:
         return []
     p = config_path(root)
@@ -332,6 +381,16 @@ def config_issues(root: Path | None) -> list[Issue]:
         r = cfg["rules"]
         if not isinstance(r, list) or not all(isinstance(x, str) and x.strip() for x in r):
             out.append(Issue("error", rel, 1, "rules must be a list of non-empty strings"))
+    rc_valid = "reviewer_count" not in cfg or _valid_reviewer_count(cfg["reviewer_count"])
+    rc = cfg["reviewer_count"] if "reviewer_count" in cfg and _valid_reviewer_count(cfg["reviewer_count"]) else 1
+    if not rc_valid:
+        out.append(Issue("error", rel, 1, f"reviewer_count is {cfg['reviewer_count']!r}; must be an integer >= 1"))
+    if "reviewer_focus" in cfg:
+        rf = cfg["reviewer_focus"]
+        if not isinstance(rf, list) or not all(isinstance(x, str) and x.strip() for x in rf):
+            out.append(Issue("error", rel, 1, "reviewer_focus must be a list of non-empty strings"))
+        elif rc_valid and len(rf) > rc:
+            out.append(Issue("error", rel, 1, f"reviewer_focus has {len(rf)} entries; must be <= reviewer_count ({rc})"))
     out += _verbless_hardware_warnings(cfg, rel)
     if "hardware_approval" not in cfg:
         return out

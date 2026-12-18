@@ -1187,6 +1187,7 @@ const parse = Object.assign({
 const defaults = {
   'parse g-02': { exit_code: scenario.parse_exit || 0, stdout: scenario.parse_stdout || JSON.stringify(parse) },
   'start g-02': { started: true, output: '', sha: 'abcdef0123456789' },
+  'commits g-02': { exit_code: 3, stdout: JSON.stringify({ base: 'main', commits: [], untracked: [], plan: [] }) },
   'step 1/1': { status: 'done', summary: 'ok', commit: 'c1', question: '' },
   'initial verify 1': { passed: true, exit_code: 0, signature: '', tail: '' },
   'after review verify 1': { passed: true, exit_code: 0, signature: '', tail: '' },
@@ -1199,16 +1200,22 @@ const defaults = {
   'record block': { exit_code: 0, output: 'c4' },
 }
 const responses = Object.assign({}, defaults, scenario.responses || {})
+const active = new Set()
 const agent = async (prompt, opts) => {
   const key = opts.label.replace(/ @ \w*$/, '')
-  calls.push({ label: key, prompt })
+  const entry = { label: key, prompt, max_concurrent: 1 }
+  calls.push(entry)
+  active.add(entry)
+  for (const e of active) e.max_concurrent = Math.max(e.max_concurrent, active.size)
+  await Promise.resolve()
+  active.delete(entry)
   if (!(key in responses)) throw new Error('unexpected agent label: ' + opts.label)
   return responses[key]
 }
 const logs = []
 ;(async () => {
   const fn = new AsyncFunction('args', 'agent', 'phase', 'log', src)
-  const result = await fn('g-02', agent, () => {}, m => logs.push(m))
+  const result = await fn(scenario.args !== undefined ? scenario.args : 'g-02', agent, () => {}, m => logs.push(m))
   console.log(JSON.stringify({ result, calls, logs }))
 })().catch(e => { console.error(e); process.exit(1) })
 """
@@ -1372,6 +1379,10 @@ const agent = async (prompt, opts) => {
     const r = friday('start g-01 --no-gate')
     return { started: r.exit_code === 0, output: r.output }
   }
+  if (L.startsWith('commits')) {
+    const r = friday('commits g-01 --json')
+    return { exit_code: r.exit_code, stdout: r.output }
+  }
   if (L === 'step 1/3') { fs.writeFileSync(repo + '/code.txt', 'x\n'); sh('git add code.txt && git commit -qm "code" -m "Directive: g-01"')
     return { status: 'done', summary: '', commit: '', question: '' } }
   if (L === 'step 2/3') { fs.mkdirSync(repo + '/runs/g-01', { recursive: true }); fs.appendFileSync(repo + '/runs/g-01/notes.md', 'measured 42\n')
@@ -1424,8 +1435,185 @@ def test_execute_prompts_for_start_and_step_briefs(tmp_path):
     start = next(c for c in out["calls"] if c["label"] == "start g-02")
     assert "friday start g-02 --no-gate" in start["prompt"]
     step = next(c for c in out["calls"] if c["label"] == "step 1/1")
-    assert "Commit only if you changed tracked files" in step["prompt"]
+    assert "g-02 step 1: <summary>" in step["prompt"]
+    assert "git commit --allow-empty" in step["prompt"]
     assert "runs/g-02/notes.md" in step["prompt"]
+
+
+def _three_steps_parse(**overrides):
+    d = {
+        "steps": [
+            {"n": 1, "text": "first step"},
+            {"n": 2, "text": "second step"},
+            {"n": 3, "text": "third step"},
+        ],
+    }
+    d.update(overrides)
+    return d
+
+
+def _three_step_responses(**overrides):
+    r = {
+        "step 1/3": {"status": "done", "summary": "s1", "commit": "c1", "question": ""},
+        "step 2/3": {"status": "done", "summary": "s2", "commit": "c2", "question": ""},
+        "step 3/3": {"status": "done", "summary": "s3", "commit": "c3", "question": ""},
+    }
+    r.update(overrides)
+    return r
+
+
+@needs_node
+def test_execute_resume_skips_committed_prefix_steps(tmp_path):
+    commits = {
+        "base": "main",
+        "commits": [
+            {"sha": "aaa11111deadbeef", "subject": "g-02 step 1: first"},
+            {"sha": "bbb22222deadbeef", "subject": "g-02 step 2: second"},
+        ],
+        "untracked": [],
+        "plan": [],
+    }
+    out = _run_execute(
+        tmp_path,
+        parse=_three_steps_parse(),
+        responses=_three_step_responses(**{
+            "commits g-02": {"exit_code": 0, "stdout": json.dumps(commits)},
+        }),
+    )
+    assert out["result"].startswith("g-02 done:")
+    step_labels = [l for l in out["labels"] if l.startswith("step ")]
+    assert step_labels == ["step 3/3"]
+    assert any("skipping step 1/3" in m and "aaa11111" in m for m in out["logs"])
+    assert any("skipping step 2/3" in m and "bbb22222" in m for m in out["logs"])
+
+
+@needs_node
+def test_execute_resume_non_contiguous_runs_only_missing_step(tmp_path):
+    commits = {
+        "base": "main",
+        "commits": [
+            {"sha": "1111aaaa0000", "subject": "g-02 step 1: first"},
+            {"sha": "3333cccc0000", "subject": "g-02 STEP 3: third"},
+            {"sha": "9999ffff0000", "subject": "g-02 step 20: word boundary check"},
+            {"sha": "8888eeee0000", "subject": "g-03 step 2: other directive"},
+        ],
+        "untracked": [],
+        "plan": [],
+    }
+    out = _run_execute(
+        tmp_path,
+        parse=_three_steps_parse(),
+        responses=_three_step_responses(**{
+            "commits g-02": {"exit_code": 0, "stdout": json.dumps(commits)},
+        }),
+    )
+    assert out["result"].startswith("g-02 done:")
+    step_labels = [l for l in out["labels"] if l.startswith("step ")]
+    assert step_labels == ["step 2/3"]
+    assert any("skipping step 1/3" in m and "1111aaaa" in m for m in out["logs"])
+    assert any("skipping step 3/3" in m and "3333cccc" in m for m in out["logs"])
+
+
+@needs_node
+def test_execute_no_commits_runs_all_steps_as_before(tmp_path):
+    out = _run_execute(
+        tmp_path,
+        parse=_three_steps_parse(),
+        responses=_three_step_responses(),
+    )
+    assert out["result"].startswith("g-02 done:")
+    step_labels = [l for l in out["labels"] if l.startswith("step ")]
+    assert step_labels == ["step 1/3", "step 2/3", "step 3/3"]
+    assert not any("skipping step" in m for m in out["logs"])
+
+
+@needs_node
+def test_execute_from_step_runs_range_unconditionally(tmp_path):
+    commits = {
+        "base": "main",
+        "commits": [
+            {"sha": "1111aaaa0000", "subject": "g-02 step 1: first"},
+            {"sha": "2222bbbb0000", "subject": "g-02 step 2: second"},
+            {"sha": "3333cccc0000", "subject": "g-02 step 3: third"},
+        ],
+        "untracked": [],
+        "plan": [],
+    }
+    for raw_args in ("g-02 --from-step 2", {"id": "g-02", "from_step": 2}):
+        out = _run_execute(
+            tmp_path,
+            args=raw_args,
+            parse=_three_steps_parse(),
+            responses=_three_step_responses(**{
+                "commits g-02": {"exit_code": 0, "stdout": json.dumps(commits)},
+            }),
+        )
+        assert out["result"].startswith("g-02 done:")
+        assert "commits g-02" not in out["labels"]
+        step_labels = [l for l in out["labels"] if l.startswith("step ")]
+        assert step_labels == ["step 2/3", "step 3/3"]
+        assert any("skipping step 1/3 (--from-step 2)" in m for m in out["logs"])
+
+
+@needs_node
+def test_execute_parallel_reviewers_with_focus_and_combined_gaps(tmp_path):
+    gap1 = {"where": "a.py:10", "problem": "missing null check", "evidence": "x.foo"}
+    gap2 = {"where": "tests/test_a.py", "problem": "missing edge test", "evidence": "only happy path"}
+    clean = {"gaps": [], "acceptance": [], "confidence": "high"}
+
+    out = _run_execute(
+        tmp_path,
+        parse={
+            "reviewer_count": 2,
+            "reviewer_focus": ["correctness and edge cases", "test coverage"],
+        },
+        responses={
+            "verifier 1/2": {"gaps": [gap1], "acceptance": [], "confidence": "high"},
+            "verifier 2/2": {"gaps": [gap2], "acceptance": [], "confidence": "high"},
+            "verifier 1/2 (2nd)": clean,
+            "verifier 2/2 (2nd)": clean,
+        },
+    )
+    assert out["result"].startswith("g-02 done:")
+    r1 = [c for c in out["calls"] if c["label"] in ("verifier 1/2", "verifier 2/2")]
+    r2 = [c for c in out["calls"] if c["label"] in ("verifier 1/2 (2nd)", "verifier 2/2 (2nd)")]
+    assert len(r1) == 2 and all(c["max_concurrent"] == 2 for c in r1)
+    assert len(r2) == 2 and all(c["max_concurrent"] == 2 for c in r2)
+    assert "Focus area for your review: correctness and edge cases" in r1[0]["prompt"]
+    assert "Focus area for your review: test coverage" in r1[1]["prompt"]
+    assert "Focus area for your review: correctness and edge cases" in r2[0]["prompt"]
+    assert "Focus area for your review: test coverage" in r2[1]["prompt"]
+
+    fix = next(c for c in out["calls"] if c["label"] == "fix review gaps")
+    assert "a.py:10: missing null check" in fix["prompt"]
+    assert "tests/test_a.py: missing edge test" in fix["prompt"]
+    fin = next(c for c in out["calls"] if c["label"] == "finish")
+    assert "a.py:10: missing null check" in fin["prompt"]
+    assert "tests/test_a.py: missing edge test" in fin["prompt"]
+
+    # Partial focus (1 focus string for 2 reviewers) and combined remaining gaps in round 2
+    rem1 = {"where": "a.py:12", "problem": "still unchecked", "evidence": "line 12"}
+    rem2 = {"where": "b.py:4", "problem": "leaks handle", "evidence": "open()"}
+    blocked = _run_execute(
+        tmp_path,
+        parse={
+            "reviewer_count": 2,
+            "reviewer_focus": ["correctness only"],
+        },
+        responses={
+            "verifier 1/2": {"gaps": [gap1], "acceptance": [], "confidence": "high"},
+            "verifier 2/2": clean,
+            "verifier 1/2 (2nd)": {"gaps": [rem1], "acceptance": [], "confidence": "high"},
+            "verifier 2/2 (2nd)": {"gaps": [rem2], "acceptance": [], "confidence": "high"},
+        },
+    )
+    br1 = [c for c in blocked["calls"] if c["label"] in ("verifier 1/2", "verifier 2/2")]
+    assert "Focus area for your review: correctness only" in br1[0]["prompt"]
+    assert "Focus area for your review:" not in br1[1]["prompt"]
+    assert blocked["result"] == (
+        "g-02 is blocked and needs you: review gaps remain: "
+        "a.py:12: still unchecked; b.py:4: leaks handle"
+    )
 
 
 def test_land_goal_refuses_undone_any_land_and_reverifies_all(done_goal):
@@ -1435,3 +1623,107 @@ def test_land_goal_refuses_undone_any_land_and_reverifies_all(done_goal):
     _git(repo, "commit", "-qam", "undo")
     r = cli(repo, "land", "--goal", "core")
     assert r.returncode == 7 and "core-02" in r.stderr
+
+
+# ---------------------------------------------------------------- exec-03: reviewer config, parse --json, step-commit matching
+def test_reviewer_config_defaults_and_valid(tmp_path):
+    assert fc.reviewer_config(tmp_path) == {"reviewer_count": 1, "reviewer_focus": []}
+    assert fc.config_issues(tmp_path) == []
+
+    cfg = tmp_path / ".claude" / "friday.json"
+    cfg.parent.mkdir()
+    cfg.write_text(json.dumps({"forge": "github"}))
+    assert fc.reviewer_config(tmp_path) == {"reviewer_count": 1, "reviewer_focus": []}
+    assert fc.config_issues(tmp_path) == []
+
+    cfg.write_text(json.dumps({"reviewer_count": 3, "reviewer_focus": [" correctness ", "tests"]}))
+    assert fc.config_issues(tmp_path) == []
+    assert fc.reviewer_config(tmp_path) == {"reviewer_count": 3, "reviewer_focus": ["correctness", "tests"]}
+
+    cfg.write_text(json.dumps({"reviewer_focus": ["edge cases"]}))
+    assert fc.config_issues(tmp_path) == []
+    assert fc.reviewer_config(tmp_path) == {"reviewer_count": 1, "reviewer_focus": ["edge cases"]}
+
+
+@pytest.mark.parametrize("bad_count", [0, -2, True, False, 1.5, "2", None])
+def test_reviewer_count_validation_rejects_invalid(tmp_path, bad_count):
+    cfg = tmp_path / ".claude" / "friday.json"
+    cfg.parent.mkdir()
+    cfg.write_text(json.dumps({"reviewer_count": bad_count}))
+    issues = fc.config_issues(tmp_path)
+    assert _has(issues, "error", "reviewer_count")
+    assert fc.reviewer_config(tmp_path) == {"reviewer_count": 1, "reviewer_focus": []}
+
+
+@pytest.mark.parametrize("payload,needle", [
+    ({"reviewer_count": 2, "reviewer_focus": "security"}, "reviewer_focus must be a list"),
+    ({"reviewer_count": 2, "reviewer_focus": [""]}, "reviewer_focus must be a list"),
+    ({"reviewer_count": 2, "reviewer_focus": ["   "]}, "reviewer_focus must be a list"),
+    ({"reviewer_count": 2, "reviewer_focus": [123]}, "reviewer_focus must be a list"),
+    ({"reviewer_count": 2, "reviewer_focus": ["a", "b", "c"]}, "<= reviewer_count (2)"),
+    ({"reviewer_focus": ["a", "b"]}, "<= reviewer_count (1)"),
+])
+def test_reviewer_focus_validation_rejects_invalid(tmp_path, payload, needle):
+    cfg = tmp_path / ".claude" / "friday.json"
+    cfg.parent.mkdir()
+    cfg.write_text(json.dumps(payload))
+    issues = fc.config_issues(tmp_path)
+    assert _has(issues, "error", needle)
+    rc = fc.reviewer_config(tmp_path)
+    assert rc["reviewer_focus"] == []
+    assert rc["reviewer_count"] == payload.get("reviewer_count", 1)
+
+
+def test_parse_directive_json_reviewer_fields(grepo):
+    r = cli(grepo, "parse", "core-02", "--json")
+    assert r.returncode == 0, r.stderr
+    d = json.loads(r.stdout)
+    assert d["reviewer_count"] == 1 and d["reviewer_focus"] == []
+
+    (grepo / ".claude" / "friday.json").write_text(json.dumps({
+        "forge": "github",
+        "reviewer_count": 3,
+        "reviewer_focus": ["correctness", "tests"],
+    }))
+    r = cli(grepo, "parse", "core-02", "--json")
+    assert r.returncode == 0, r.stderr
+    d = json.loads(r.stdout)
+    assert d["reviewer_count"] == 3 and d["reviewer_focus"] == ["correctness", "tests"]
+
+
+def test_committed_step_numbers_matching():
+    commits = [
+        ("aaa", "core-01 step 1: first"),
+        ("bbb", "core-01 STEP 3: non-contiguous uppercase"),
+        ("ccc", "core-01 Step 10: tenth step"),
+        ("ddd", "core-02 step 2: other directive"),
+        ("eee", "my-core-01 step 4: prefixed directive"),
+        ("fff", "core-010 step 5: different directive id"),
+        ("ggg", "core-01 step 6a: non-word-bounded"),
+        ("hhh", "core-01 step 0: zero ignored"),
+    ]
+    assert fc.committed_step_numbers(commits, "core-01") == {1, 3, 10}
+    assert fc.committed_step_numbers([{"sha": "111", "subject": "core-01 step 10: only ten"}], "core-01") == {10}
+    assert fc.committed_step_numbers(["core-01 step 2: plain string", "core-01 step 5: fifth"], "core-01") == {2, 5}
+    assert fc.committed_step_numbers(commits, "") == set()
+
+
+def test_empty_commit_appears_in_friday_commits_json(grepo2):
+    assert cli(grepo2, "start", "core-01").returncode == 0
+    _git(grepo2, "commit", "--allow-empty", "--no-verify", "-qm", "core-01 step 1: check only\n\nDirective: core-01")
+    empty_sha = _git(grepo2, "rev-parse", "HEAD")
+    (grepo2 / "work.txt").write_text("ok\n")
+    _git(grepo2, "add", "work.txt")
+    _git(grepo2, "commit", "--no-verify", "-qm", "core-01 step 3: add work\n\nDirective: core-01")
+    work_sha = _git(grepo2, "rev-parse", "HEAD")
+
+    r = cli(grepo2, "commits", "core-01", "--json")
+    assert r.returncode == 0, r.stderr
+    data = json.loads(r.stdout)
+    by_sha = {c["sha"]: c["subject"] for c in data["commits"]}
+    assert by_sha == {
+        empty_sha: "core-01 step 1: check only",
+        work_sha: "core-01 step 3: add work",
+    }
+    assert data["plan"] == [] and data["untracked"] == []
+    assert fc.committed_step_numbers(data["commits"], "core-01") == {1, 3}

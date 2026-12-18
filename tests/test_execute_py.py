@@ -67,6 +67,7 @@ def _run_scenario(
     parse_exit: int = 0,
     parse_stdout: str | None = None,
     start_res: dict[str, Any] | None = None,
+    commits_res: dict[str, Any] | None = None,
     finish_res: dict[str, Any] | None = None,
     land_res: dict[str, Any] | None = None,
     land_goal_res: dict[str, Any] | None = None,
@@ -110,6 +111,11 @@ def _run_scenario(
         if sub == "parse":
             out = json.dumps(parsed_obj) if parse_stdout is None else parse_stdout
             return {"exit_code": parse_exit, "stdout": out, "stderr": "", "output": out}
+        if sub == "commits":
+            if commits_res is not None:
+                return commits_res
+            empty = json.dumps({"base": "main", "commits": [], "untracked": [], "plan": []})
+            return {"exit_code": 3, "stdout": empty, "stderr": "", "output": empty}
         if sub == "finish":
             return finish_res if finish_res is not None else {"exit_code": 0, "stdout": "c4\n", "stderr": "", "output": "c4"}
         if sub == "land":
@@ -127,9 +133,17 @@ def _run_scenario(
         assert v_queue, f"unexpected verify call: {cmd}"
         return v_queue.pop(0)
 
+    active_agents: list[dict[str, Any]] = []
+
     async def fake_agent(prompt: str, **kwargs: Any) -> Any:
         role = kwargs.get("role", "")
-        agent_calls.append({"prompt": prompt, **kwargs})
+        entry = {"prompt": prompt, "max_concurrent": 1, **kwargs}
+        agent_calls.append(entry)
+        active_agents.append(entry)
+        for item in active_agents:
+            item["max_concurrent"] = max(item["max_concurrent"], len(active_agents))
+        await asyncio.sleep(0)
+        active_agents.remove(entry)
         if role not in a_map:
             raise AssertionError(f"unexpected agent role: {role!r}")
         val = a_map[role]
@@ -368,6 +382,191 @@ def test_review_persistent_gaps_block_with_verify_state():
     assert out["result"] == "g-02 is blocked and needs you: review gaps remain: foo.py:10: off by one"
     finish_call = out["cli"][-1]
     assert "--blocked" in finish_call and "--verify" in finish_call
+
+
+# ---------------------------------------------------------------- resume, --from-step, parallel reviewers (exec-04)
+def _three_steps_parse(**overrides: Any) -> dict[str, Any]:
+    return _base_parse(
+        steps=[
+            {"n": 1, "text": "first step", "heavy": False},
+            {"n": 2, "text": "second step", "heavy": False},
+            {"n": 3, "text": "third step", "heavy": False},
+        ],
+        **overrides,
+    )
+
+
+def _three_step_agents(**overrides: Any) -> dict[str, Any]:
+    res: dict[str, Any] = {
+        "step 1/3": {"status": "done", "summary": "s1", "commit": "c1", "question": ""},
+        "step 2/3": {"status": "done", "summary": "s2", "commit": "c2", "question": ""},
+        "step 3/3": {"status": "done", "summary": "s3", "commit": "c3", "question": ""},
+    }
+    res.update(overrides)
+    return res
+
+
+def test_resume_skips_committed_prefix_steps():
+    commits = {
+        "base": "main",
+        "commits": [
+            {"sha": "aaa11111deadbeef", "subject": "g-02 step 1: first"},
+            {"sha": "bbb22222deadbeef", "subject": "g-02 step 2: second"},
+        ],
+        "untracked": [],
+        "plan": [],
+    }
+    out = _run_scenario(
+        parse_data=_three_steps_parse(),
+        commits_res={"exit_code": 0, "stdout": json.dumps(commits), "stderr": "", "output": ""},
+        agent_results=_three_step_agents(),
+    )
+    assert out["result"].startswith("g-02 done:")
+    step_agents = [a for a in out["agents"] if a["role"].startswith("step ")]
+    assert [a["role"] for a in step_agents] == ["step 3/3"]
+    assert "g-02 step 3: <summary>" in step_agents[0]["prompt"]
+    assert "git commit --allow-empty" in step_agents[0]["prompt"]
+    assert any("skipping step 1/3" in m and "aaa11111" in m for m in out["logs"])
+    assert any("skipping step 2/3" in m and "bbb22222" in m for m in out["logs"])
+
+
+def test_resume_non_contiguous_runs_only_missing_step():
+    commits = {
+        "base": "main",
+        "commits": [
+            {"sha": "1111aaaa0000", "subject": "g-02 step 1: first"},
+            {"sha": "3333cccc0000", "subject": "g-02 STEP 3: third"},
+            {"sha": "9999ffff0000", "subject": "g-02 step 20: word boundary check"},
+            {"sha": "8888eeee0000", "subject": "g-03 step 2: other directive"},
+        ],
+        "untracked": [],
+        "plan": [],
+    }
+    out = _run_scenario(
+        parse_data=_three_steps_parse(),
+        commits_res={"exit_code": 0, "stdout": json.dumps(commits), "stderr": "", "output": ""},
+        agent_results=_three_step_agents(),
+    )
+    assert out["result"].startswith("g-02 done:")
+    step_roles = [a["role"] for a in out["agents"] if a["role"].startswith("step ")]
+    assert step_roles == ["step 2/3"]
+    assert any("skipping step 1/3" in m and "1111aaaa" in m for m in out["logs"])
+    assert any("skipping step 3/3" in m and "3333cccc" in m for m in out["logs"])
+
+
+def test_no_commits_runs_all_steps_as_before():
+    for commits_res in (
+        None,  # default exit 3
+        {
+            "exit_code": 0,
+            "stdout": json.dumps({"base": "main", "commits": [], "untracked": [], "plan": []}),
+            "stderr": "",
+            "output": "",
+        },
+    ):
+        out = _run_scenario(
+            parse_data=_three_steps_parse(),
+            commits_res=commits_res,
+            agent_results=_three_step_agents(),
+        )
+        assert out["result"].startswith("g-02 done:")
+        step_roles = [a["role"] for a in out["agents"] if a["role"].startswith("step ")]
+        assert step_roles == ["step 1/3", "step 2/3", "step 3/3"]
+        assert not any("skipping step" in m for m in out["logs"])
+
+
+def test_from_step_runs_range_unconditionally_and_validates_bounds():
+    commits = {
+        "base": "main",
+        "commits": [
+            {"sha": "1111aaaa0000", "subject": "g-02 step 1: first"},
+            {"sha": "2222bbbb0000", "subject": "g-02 step 2: second"},
+            {"sha": "3333cccc0000", "subject": "g-02 step 3: third"},
+        ],
+        "untracked": [],
+        "plan": [],
+    }
+    for raw_args in ("g-02 --from-step 2", "g-02 --from-step=2", {"id": "g-02", "from_step": 2}):
+        out = _run_scenario(
+            raw_args=raw_args,
+            parse_data=_three_steps_parse(),
+            commits_res={"exit_code": 0, "stdout": json.dumps(commits), "stderr": "", "output": ""},
+            agent_results=_three_step_agents(),
+        )
+        assert out["result"].startswith("g-02 done:")
+        assert all(c[1] != "commits" for c in out["cli"])
+        step_roles = [a["role"] for a in out["agents"] if a["role"].startswith("step ")]
+        assert step_roles == ["step 2/3", "step 3/3"]
+        assert any("skipping step 1/3 (--from-step 2)" in m for m in out["logs"])
+
+    with pytest.raises(ValueError, match="out of range"):
+        _run_scenario(raw_args={"id": "g-02", "from_step": 4}, parse_data=_three_steps_parse())
+
+    with pytest.raises(ValueError, match="invalid --from-step"):
+        _run_scenario(raw_args="g-02 --from-step 0", parse_data=_three_steps_parse())
+
+
+def test_parallel_reviewers_with_focus_and_combined_gaps():
+    ok_v = {"ran": True, "not_run_reason": "", "passed": True, "exit_code": 0, "signature": "", "tail": ""}
+    gap1 = {"where": "a.py:10", "problem": "missing null check", "evidence": "x.foo"}
+    gap2 = {"where": "tests/test_a.py", "problem": "missing edge test", "evidence": "only happy path"}
+    clean = {"gaps": [], "acceptance": [], "confidence": "high"}
+
+    d = _base_parse(
+        reviewer_count=2,
+        reviewer_focus=["correctness and edge cases", "test coverage"],
+    )
+    out = _run_scenario(
+        parse_data=d,
+        verify_results=[ok_v, ok_v],
+        agent_results={
+            "verifier 1/2": {"gaps": [gap1], "acceptance": [], "confidence": "high"},
+            "verifier 2/2": {"gaps": [gap2], "acceptance": [], "confidence": "high"},
+            "verifier 1/2 (2nd)": clean,
+            "verifier 2/2 (2nd)": clean,
+        },
+    )
+    assert out["result"].startswith("g-02 done:")
+    r1 = [a for a in out["agents"] if a["role"] in ("verifier 1/2", "verifier 2/2")]
+    r2 = [a for a in out["agents"] if a["role"] in ("verifier 1/2 (2nd)", "verifier 2/2 (2nd)")]
+    assert len(r1) == 2 and all(a["max_concurrent"] == 2 for a in r1)
+    assert len(r2) == 2 and all(a["max_concurrent"] == 2 for a in r2)
+    for v in r1 + r2:
+        assert v["type_name"] == "research"
+        assert v["model"] == "pro"
+        assert v["schema"] == REVIEW
+    assert "Focus area for your review: correctness and edge cases" in r1[0]["prompt"]
+    assert "Focus area for your review: test coverage" in r1[1]["prompt"]
+    assert "Focus area for your review: correctness and edge cases" in r2[0]["prompt"]
+    assert "Focus area for your review: test coverage" in r2[1]["prompt"]
+
+    fix = next(a for a in out["agents"] if a["role"] == "fix review gaps")
+    assert "a.py:10: missing null check" in fix["prompt"]
+    assert "tests/test_a.py: missing edge test" in fix["prompt"]
+    finish_call = next(c for c in out["cli"] if c[1] == "finish")
+    assert any("a.py:10: missing null check" in tok and "tests/test_a.py: missing edge test" in tok for tok in finish_call)
+
+    # Partial focus (1 focus string for 2 reviewers) and combined remaining gaps in round 2
+    rem1 = {"where": "a.py:12", "problem": "still unchecked", "evidence": "line 12"}
+    rem2 = {"where": "b.py:4", "problem": "leaks handle", "evidence": "open()"}
+    d_partial = _base_parse(reviewer_count=2, reviewer_focus=["correctness only"])
+    blocked = _run_scenario(
+        parse_data=d_partial,
+        verify_results=[ok_v, ok_v],
+        agent_results={
+            "verifier 1/2": {"gaps": [gap1], "acceptance": [], "confidence": "high"},
+            "verifier 2/2": clean,
+            "verifier 1/2 (2nd)": {"gaps": [rem1], "acceptance": [], "confidence": "high"},
+            "verifier 2/2 (2nd)": {"gaps": [rem2], "acceptance": [], "confidence": "high"},
+        },
+    )
+    br1 = [a for a in blocked["agents"] if a["role"] in ("verifier 1/2", "verifier 2/2")]
+    assert "Focus area for your review: correctness only" in br1[0]["prompt"]
+    assert "Focus area for your review:" not in br1[1]["prompt"]
+    assert blocked["result"] == (
+        "g-02 is blocked and needs you: review gaps remain: "
+        "a.py:12: still unchecked; b.py:4: leaks handle"
+    )
 
 
 # ---------------------------------------------------------------- land phase matrix
