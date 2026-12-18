@@ -1,8 +1,7 @@
 ---
 name: execute
-description: User-invoked. Execute one approved friday directive on the goal model (prepare, implement, verify, independent review, land).
+description: Execute one approved friday directive end-to-end via friday's Python workflow (prepare, implement, verify, independent review, land). Use whenever the user asks to execute, run, or work through an approved directive—never start execution unprompted during planning.
 argument-hint: "<directive-id>"
-disable-model-invocation: true
 ---
 
 # /friday:execute
