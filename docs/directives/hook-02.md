@@ -1,5 +1,5 @@
 # hook-02: Session-scoped Stop Verify gate, per-session block counter, `FRIDAY_STOP_GATE=0` opt-out, tests, and spec update
-Status: approved
+Status: done
 Goal: stop-gate-session
 Node: any
 Deliverable: code
@@ -21,3 +21,12 @@ When a directive is active in a worktree with the stop gate on, only the session
 - Changing how hardware leases or waiting records track sessions.
 
 ## Log
+
+### 2026-12-18
+Commits:
+- c142fc4 hook-02 step 1: add --session to friday start and clean up stop-block counters in clear_marker
+- c3400e3 hook-02 step 2: stamp session on friday start and scope stop gate per session
+- d98101e hook-02 step 3: add unit tests for session-scoped stop gate and counter isolation
+- f0db2cb hook-02 step 4: document session-scoped stop gate, --session, and counter cleanup in spec
+Verify: Verify passed: uv run --with pytest --with pyyaml pytest -q tests/test_docs.py tests/test_spec.py && uv run --with pytest --with pyyaml pytest -q && claude plugin validate .
+Independent review: no gaps

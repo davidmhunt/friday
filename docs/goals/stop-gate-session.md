@@ -1,5 +1,5 @@
 # stop-gate-session: Scope the Stop Verify gate and counter to the executing session (fixes #41)
-Status: approved
+Status: running
 Base: main
 Land: pr
 
