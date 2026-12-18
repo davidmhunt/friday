@@ -1,5 +1,5 @@
 # execute-resume: Resume `/friday:execute` from committed steps and support configurable parallel reviewers (fixes #39)
-Status: running
+Status: done
 Base: main
 Land: pr
 
@@ -12,3 +12,4 @@ Land: pr
 3. exec-05: Spec, workflow docs, and agent instructions for step-naming, resume, and configurable reviewers
 
 ## Log
+- 2026-12-18: Landed: 3 directive(s) reverified on friday/execute-resume; PR into main.
