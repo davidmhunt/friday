@@ -1200,9 +1200,15 @@ const defaults = {
   'record block': { exit_code: 0, output: 'c4' },
 }
 const responses = Object.assign({}, defaults, scenario.responses || {})
+const active = new Set()
 const agent = async (prompt, opts) => {
   const key = opts.label.replace(/ @ \w*$/, '')
-  calls.push({ label: key, prompt })
+  const entry = { label: key, prompt, max_concurrent: 1 }
+  calls.push(entry)
+  active.add(entry)
+  for (const e of active) e.max_concurrent = Math.max(e.max_concurrent, active.size)
+  await Promise.resolve()
+  active.delete(entry)
   if (!(key in responses)) throw new Error('unexpected agent label: ' + opts.label)
   return responses[key]
 }
@@ -1432,6 +1438,182 @@ def test_execute_prompts_for_start_and_step_briefs(tmp_path):
     assert "g-02 step 1: <summary>" in step["prompt"]
     assert "git commit --allow-empty" in step["prompt"]
     assert "runs/g-02/notes.md" in step["prompt"]
+
+
+def _three_steps_parse(**overrides):
+    d = {
+        "steps": [
+            {"n": 1, "text": "first step"},
+            {"n": 2, "text": "second step"},
+            {"n": 3, "text": "third step"},
+        ],
+    }
+    d.update(overrides)
+    return d
+
+
+def _three_step_responses(**overrides):
+    r = {
+        "step 1/3": {"status": "done", "summary": "s1", "commit": "c1", "question": ""},
+        "step 2/3": {"status": "done", "summary": "s2", "commit": "c2", "question": ""},
+        "step 3/3": {"status": "done", "summary": "s3", "commit": "c3", "question": ""},
+    }
+    r.update(overrides)
+    return r
+
+
+@needs_node
+def test_execute_resume_skips_committed_prefix_steps(tmp_path):
+    commits = {
+        "base": "main",
+        "commits": [
+            {"sha": "aaa11111deadbeef", "subject": "g-02 step 1: first"},
+            {"sha": "bbb22222deadbeef", "subject": "g-02 step 2: second"},
+        ],
+        "untracked": [],
+        "plan": [],
+    }
+    out = _run_execute(
+        tmp_path,
+        parse=_three_steps_parse(),
+        responses=_three_step_responses(**{
+            "commits g-02": {"exit_code": 0, "stdout": json.dumps(commits)},
+        }),
+    )
+    assert out["result"].startswith("g-02 done:")
+    step_labels = [l for l in out["labels"] if l.startswith("step ")]
+    assert step_labels == ["step 3/3"]
+    assert any("skipping step 1/3" in m and "aaa11111" in m for m in out["logs"])
+    assert any("skipping step 2/3" in m and "bbb22222" in m for m in out["logs"])
+
+
+@needs_node
+def test_execute_resume_non_contiguous_runs_only_missing_step(tmp_path):
+    commits = {
+        "base": "main",
+        "commits": [
+            {"sha": "1111aaaa0000", "subject": "g-02 step 1: first"},
+            {"sha": "3333cccc0000", "subject": "g-02 STEP 3: third"},
+            {"sha": "9999ffff0000", "subject": "g-02 step 20: word boundary check"},
+            {"sha": "8888eeee0000", "subject": "g-03 step 2: other directive"},
+        ],
+        "untracked": [],
+        "plan": [],
+    }
+    out = _run_execute(
+        tmp_path,
+        parse=_three_steps_parse(),
+        responses=_three_step_responses(**{
+            "commits g-02": {"exit_code": 0, "stdout": json.dumps(commits)},
+        }),
+    )
+    assert out["result"].startswith("g-02 done:")
+    step_labels = [l for l in out["labels"] if l.startswith("step ")]
+    assert step_labels == ["step 2/3"]
+    assert any("skipping step 1/3" in m and "1111aaaa" in m for m in out["logs"])
+    assert any("skipping step 3/3" in m and "3333cccc" in m for m in out["logs"])
+
+
+@needs_node
+def test_execute_no_commits_runs_all_steps_as_before(tmp_path):
+    out = _run_execute(
+        tmp_path,
+        parse=_three_steps_parse(),
+        responses=_three_step_responses(),
+    )
+    assert out["result"].startswith("g-02 done:")
+    step_labels = [l for l in out["labels"] if l.startswith("step ")]
+    assert step_labels == ["step 1/3", "step 2/3", "step 3/3"]
+    assert not any("skipping step" in m for m in out["logs"])
+
+
+@needs_node
+def test_execute_from_step_runs_range_unconditionally(tmp_path):
+    commits = {
+        "base": "main",
+        "commits": [
+            {"sha": "1111aaaa0000", "subject": "g-02 step 1: first"},
+            {"sha": "2222bbbb0000", "subject": "g-02 step 2: second"},
+            {"sha": "3333cccc0000", "subject": "g-02 step 3: third"},
+        ],
+        "untracked": [],
+        "plan": [],
+    }
+    for raw_args in ("g-02 --from-step 2", {"id": "g-02", "from_step": 2}):
+        out = _run_execute(
+            tmp_path,
+            args=raw_args,
+            parse=_three_steps_parse(),
+            responses=_three_step_responses(**{
+                "commits g-02": {"exit_code": 0, "stdout": json.dumps(commits)},
+            }),
+        )
+        assert out["result"].startswith("g-02 done:")
+        assert "commits g-02" not in out["labels"]
+        step_labels = [l for l in out["labels"] if l.startswith("step ")]
+        assert step_labels == ["step 2/3", "step 3/3"]
+        assert any("skipping step 1/3 (--from-step 2)" in m for m in out["logs"])
+
+
+@needs_node
+def test_execute_parallel_reviewers_with_focus_and_combined_gaps(tmp_path):
+    gap1 = {"where": "a.py:10", "problem": "missing null check", "evidence": "x.foo"}
+    gap2 = {"where": "tests/test_a.py", "problem": "missing edge test", "evidence": "only happy path"}
+    clean = {"gaps": [], "acceptance": [], "confidence": "high"}
+
+    out = _run_execute(
+        tmp_path,
+        parse={
+            "reviewer_count": 2,
+            "reviewer_focus": ["correctness and edge cases", "test coverage"],
+        },
+        responses={
+            "verifier 1/2": {"gaps": [gap1], "acceptance": [], "confidence": "high"},
+            "verifier 2/2": {"gaps": [gap2], "acceptance": [], "confidence": "high"},
+            "verifier 1/2 (2nd)": clean,
+            "verifier 2/2 (2nd)": clean,
+        },
+    )
+    assert out["result"].startswith("g-02 done:")
+    r1 = [c for c in out["calls"] if c["label"] in ("verifier 1/2", "verifier 2/2")]
+    r2 = [c for c in out["calls"] if c["label"] in ("verifier 1/2 (2nd)", "verifier 2/2 (2nd)")]
+    assert len(r1) == 2 and all(c["max_concurrent"] == 2 for c in r1)
+    assert len(r2) == 2 and all(c["max_concurrent"] == 2 for c in r2)
+    assert "Focus area for your review: correctness and edge cases" in r1[0]["prompt"]
+    assert "Focus area for your review: test coverage" in r1[1]["prompt"]
+    assert "Focus area for your review: correctness and edge cases" in r2[0]["prompt"]
+    assert "Focus area for your review: test coverage" in r2[1]["prompt"]
+
+    fix = next(c for c in out["calls"] if c["label"] == "fix review gaps")
+    assert "a.py:10: missing null check" in fix["prompt"]
+    assert "tests/test_a.py: missing edge test" in fix["prompt"]
+    fin = next(c for c in out["calls"] if c["label"] == "finish")
+    assert "a.py:10: missing null check" in fin["prompt"]
+    assert "tests/test_a.py: missing edge test" in fin["prompt"]
+
+    # Partial focus (1 focus string for 2 reviewers) and combined remaining gaps in round 2
+    rem1 = {"where": "a.py:12", "problem": "still unchecked", "evidence": "line 12"}
+    rem2 = {"where": "b.py:4", "problem": "leaks handle", "evidence": "open()"}
+    blocked = _run_execute(
+        tmp_path,
+        parse={
+            "reviewer_count": 2,
+            "reviewer_focus": ["correctness only"],
+        },
+        responses={
+            "verifier 1/2": {"gaps": [gap1], "acceptance": [], "confidence": "high"},
+            "verifier 2/2": clean,
+            "verifier 1/2 (2nd)": {"gaps": [rem1], "acceptance": [], "confidence": "high"},
+            "verifier 2/2 (2nd)": {"gaps": [rem2], "acceptance": [], "confidence": "high"},
+        },
+    )
+    br1 = [c for c in blocked["calls"] if c["label"] in ("verifier 1/2", "verifier 2/2")]
+    assert "Focus area for your review: correctness only" in br1[0]["prompt"]
+    assert "Focus area for your review:" not in br1[1]["prompt"]
+    assert blocked["result"] == (
+        "g-02 is blocked and needs you: review gaps remain: "
+        "a.py:12: still unchecked; b.py:4: leaks handle"
+    )
 
 
 def test_land_goal_refuses_undone_any_land_and_reverifies_all(done_goal):
