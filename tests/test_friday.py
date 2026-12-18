@@ -1187,6 +1187,7 @@ const parse = Object.assign({
 const defaults = {
   'parse g-02': { exit_code: scenario.parse_exit || 0, stdout: scenario.parse_stdout || JSON.stringify(parse) },
   'start g-02': { started: true, output: '', sha: 'abcdef0123456789' },
+  'commits g-02': { exit_code: 3, stdout: JSON.stringify({ base: 'main', commits: [], untracked: [], plan: [] }) },
   'step 1/1': { status: 'done', summary: 'ok', commit: 'c1', question: '' },
   'initial verify 1': { passed: true, exit_code: 0, signature: '', tail: '' },
   'after review verify 1': { passed: true, exit_code: 0, signature: '', tail: '' },
@@ -1208,7 +1209,7 @@ const agent = async (prompt, opts) => {
 const logs = []
 ;(async () => {
   const fn = new AsyncFunction('args', 'agent', 'phase', 'log', src)
-  const result = await fn('g-02', agent, () => {}, m => logs.push(m))
+  const result = await fn(scenario.args !== undefined ? scenario.args : 'g-02', agent, () => {}, m => logs.push(m))
   console.log(JSON.stringify({ result, calls, logs }))
 })().catch(e => { console.error(e); process.exit(1) })
 """
@@ -1372,6 +1373,10 @@ const agent = async (prompt, opts) => {
     const r = friday('start g-01 --no-gate')
     return { started: r.exit_code === 0, output: r.output }
   }
+  if (L.startsWith('commits')) {
+    const r = friday('commits g-01 --json')
+    return { exit_code: r.exit_code, stdout: r.output }
+  }
   if (L === 'step 1/3') { fs.writeFileSync(repo + '/code.txt', 'x\n'); sh('git add code.txt && git commit -qm "code" -m "Directive: g-01"')
     return { status: 'done', summary: '', commit: '', question: '' } }
   if (L === 'step 2/3') { fs.mkdirSync(repo + '/runs/g-01', { recursive: true }); fs.appendFileSync(repo + '/runs/g-01/notes.md', 'measured 42\n')
@@ -1424,7 +1429,8 @@ def test_execute_prompts_for_start_and_step_briefs(tmp_path):
     start = next(c for c in out["calls"] if c["label"] == "start g-02")
     assert "friday start g-02 --no-gate" in start["prompt"]
     step = next(c for c in out["calls"] if c["label"] == "step 1/1")
-    assert "Commit only if you changed tracked files" in step["prompt"]
+    assert "g-02 step 1: <summary>" in step["prompt"]
+    assert "git commit --allow-empty" in step["prompt"]
     assert "runs/g-02/notes.md" in step["prompt"]
 
 

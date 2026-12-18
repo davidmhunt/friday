@@ -12,10 +12,50 @@ export const meta = {
 }
 
 // ---------------------------------------------------------------- input
-const id = String((args && typeof args === 'object' ? args.id : args) || '').trim()
-if (!/^[a-z0-9][a-z0-9_-]*-\d{2,}$/.test(id)) {
-  throw new Error('usage: /friday:execute <directive id>, e.g. /friday:execute core-03')
+function parseArgs(raw) {
+  let id = ''
+  let fromStepRaw
+  const parseString = str => {
+    const tokens = String(str || '').trim().split(/\s+/).filter(Boolean)
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i]
+      if (tok === '--from-step') {
+        if (i + 1 >= tokens.length) throw new Error('--from-step requires a positive integer')
+        fromStepRaw = tokens[++i]
+      } else if (tok.startsWith('--from-step=')) {
+        fromStepRaw = tok.slice('--from-step='.length)
+      } else if (tok.startsWith('-')) {
+        throw new Error(`unknown option: ${tok}`)
+      } else if (!id) {
+        id = tok
+      } else {
+        throw new Error('usage: /friday:execute <directive id> [--from-step N], e.g. /friday:execute core-03')
+      }
+    }
+  }
+  if (raw && typeof raw === 'object') {
+    const rawId = String(raw.id || '').trim()
+    if (raw.from_step !== undefined && raw.from_step !== null && raw.from_step !== '') fromStepRaw = raw.from_step
+    else if (raw.fromStep !== undefined && raw.fromStep !== null && raw.fromStep !== '') fromStepRaw = raw.fromStep
+    else if (raw['from-step'] !== undefined && raw['from-step'] !== null && raw['from-step'] !== '') fromStepRaw = raw['from-step']
+    if (fromStepRaw === undefined && /\s/.test(rawId)) parseString(rawId)
+    else id = rawId
+  } else {
+    parseString(raw)
+  }
+  if (!/^[a-z0-9][a-z0-9_-]*-\d{2,}$/.test(id)) {
+    throw new Error('usage: /friday:execute <directive id> [--from-step N], e.g. /friday:execute core-03')
+  }
+  let fromStep = null
+  if (fromStepRaw !== undefined) {
+    if (typeof fromStepRaw === 'boolean') throw new Error(`invalid --from-step value: ${fromStepRaw}`)
+    const s = String(fromStepRaw).trim()
+    if (!/^[1-9]\d*$/.test(s)) throw new Error(`invalid --from-step value: ${fromStepRaw} (expected an integer >= 1)`)
+    fromStep = Number(s)
+  }
+  return { id, fromStep }
 }
+const { id, fromStep } = parseArgs(args)
 const MAX_FIX_ROUNDS = 4        // verify -> fix cycles before giving up
 const MAX_SAME_FAILURE = 2      // the same failure this many rounds in a row = no progress
 
@@ -25,6 +65,14 @@ const PARSE = {
   required: ['exit_code', 'stdout'],
   properties: {
     exit_code: { type: 'integer', description: 'exit code of friday parse' },
+    stdout: { type: 'string', description: 'its stdout, verbatim' },
+  },
+}
+const COMMITS = {
+  type: 'object',
+  required: ['exit_code', 'stdout'],
+  properties: {
+    exit_code: { type: 'integer', description: 'exit code of friday commits' },
     stdout: { type: 'string', description: 'its stdout, verbatim' },
   },
 }
@@ -135,6 +183,29 @@ function allGaps(r) {
   return gaps
 }
 
+// Map step number -> commit SHAs from `friday commits <id> --json` entries whose subject
+// contains `<id> step N` (word-bounded so `step 1` does not match `step 10`).
+function committedStepShas(commits, directiveId) {
+  const map = new Map()
+  if (!directiveId || !Array.isArray(commits)) return map
+  const esc = directiveId.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+  const pat = new RegExp(`(?<![A-Za-z0-9_-])${esc}\\s+[Ss][Tt][Ee][Pp]\\s+(\\d+)\\b`, 'g')
+  for (const item of commits) {
+    const subject = item && typeof item === 'object' ? String(item.subject || '') : String(item || '')
+    const sha = item && typeof item === 'object' ? String(item.sha || '') : ''
+    pat.lastIndex = 0
+    let m
+    while ((m = pat.exec(subject)) !== null) {
+      const n = Number(m[1])
+      if (n >= 1) {
+        if (!map.has(n)) map.set(n, [])
+        if (sha) map.get(n).push(sha)
+      }
+    }
+  }
+  return map
+}
+
 const verifyLineOf = () => `Verify passed: ${String(directiveVerify).replace(/`/g, "'")}`
 let directiveVerify = ''
 
@@ -198,15 +269,45 @@ if (Array.isArray(d.errors) && d.errors.length) return await block(`parse failed
 if (!(d.status === 'approved' || String(d.status).startsWith('running@'))) {
   return await block(`Status is "${d.status}", not approved`)
 }
+if (fromStep !== null && (fromStep < 1 || fromStep > d.steps.length)) {
+  throw new Error(`--from-step ${fromStep} is out of range (directive ${id} has ${d.steps.length} step(s))`)
+}
 log(`${id}: ${d.steps.map(s => `${s.n}. ${s.text.slice(0, 60)}`).join(' | ')}`)
 
 // ---------------------------------------------------------------- implement
 phase('Implement')
+let committedSteps = new Map()
+if (fromStep === null) {
+  const commitsRes = await agent(
+    `Run \`friday commits ${id} --json\` (the session's current directory is the repo root; the goal branch is at commit ${sha}). Return its exit code and its stdout verbatim (do not summarise or reformat). Change nothing. ${ALONE}`,
+    { agentType: 'friday:runner', schema: COMMITS, label: `commits ${id} @ ${sha.slice(0, 8)}`, phase: 'Implement' },
+  )
+  if (commitsRes && commitsRes.exit_code === 0) {
+    try {
+      const cdata = JSON.parse(commitsRes.stdout)
+      committedSteps = committedStepShas(cdata && cdata.commits, id)
+    } catch (e) {
+      log(`${id}: could not parse friday commits --json output; running all steps`)
+    }
+  } else if (commitsRes && commitsRes.exit_code !== 3) {
+    log(`${id}: friday commits --json exited ${commitsRes.exit_code}; running all steps`)
+  }
+}
 for (const s of d.steps) {
+  if (fromStep !== null) {
+    if (s.n < fromStep) {
+      log(`${id}: skipping step ${s.n}/${d.steps.length} (--from-step ${fromStep})`)
+      continue
+    }
+  } else if (committedSteps.has(s.n)) {
+    const shas = committedSteps.get(s.n)
+    log(`${id}: skipping step ${s.n}/${d.steps.length} (already committed: ${shas.map(x => x.slice(0, 8)).join(', ') || 'commit'})`)
+    continue
+  }
   const opts = { agentType: 'friday:implementer', schema: STEP, label: `step ${s.n}/${d.steps.length}${s.heavy ? ' [heavy]' : ''}`, phase: 'Implement' }
   if (s.heavy) opts.model = 'opus'
   const r = await agent(
-    `Implement step ${s.n} of friday directive ${id} (${directive}) on branch ${d.land === 'pr' ? `friday/${id}` : `friday/${d.goal}`}.\n\nStep ${s.n}: ${s.text}\n\nRead the whole directive first (goal, out of scope). Earlier steps are already committed. Prove the step with a focused check. Commit only if you changed tracked files (last line \`Directive: ${id}\`); if the step only reproduces, measures or inspects, append your findings to \`runs/${id}/notes.md\` (plain lines or \`- \` bullets, never \`#\` headings) and do not commit.${rulesBlock(d.rules)}`,
+    `Implement step ${s.n} of friday directive ${id} (${directive}) on branch ${d.land === 'pr' ? `friday/${id}` : `friday/${d.goal}`}.\n\nStep ${s.n}: ${s.text}\n\nRead the whole directive first (goal, out of scope). Earlier steps are already committed. Prove the step with a focused check. Commit your work with subject \`${id} step ${s.n}: <summary>\` and last line \`Directive: ${id}\`. If the step only reproduces, measures or inspects (no tracked file changes), append your findings to \`runs/${id}/notes.md\` (plain lines or \`- \` bullets, never \`#\` headings) and you may record completion with \`git commit --allow-empty\` using the same subject and \`Directive: ${id}\` trailer.${rulesBlock(d.rules)}`,
     opts,
   )
   if (!r) return await block(`step ${s.n} agent did not return`)
