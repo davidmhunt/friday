@@ -174,6 +174,33 @@ def directive_commits(root: Path | str, did: str) -> dict:
     return {"base": base, "commits": commits, "untracked": untracked, "plan": plan}
 
 
+def committed_step_numbers(commits: list | tuple, directive_id: str) -> set[int]:
+    """Step numbers parsed from commit subjects matching `<directive_id> step N`
+    (word-bounded so `step 1` does not match `step 10`, case-insensitive on `step`).
+    Accepts `(sha, subject)` pairs (as returned by `directive_commits()`),
+    `{"subject": ...}` dicts (as emitted by `friday commits --json`), or subject strings."""
+    if not directive_id:
+        return set()
+    pat = re.compile(rf"(?<![A-Za-z0-9_-]){re.escape(directive_id)}\s+(?i:step)\s+(\d+)\b")
+    steps: set[int] = set()
+    for item in commits:
+        if isinstance(item, dict):
+            subject = item.get("subject", "")
+        elif isinstance(item, (tuple, list)):
+            subject = item[1] if len(item) >= 2 else (item[0] if item else "")
+        elif isinstance(item, str):
+            subject = item
+        else:
+            continue
+        if not isinstance(subject, str):
+            continue
+        for m in pat.finditer(subject):
+            n = int(m.group(1))
+            if n >= 1:
+                steps.add(n)
+    return steps
+
+
 # ---------------------------------------------------------------- config
 def config_path(root: Path | None) -> Path | None:
     """The repo's friday config file: `.claude/friday.json` first, else `.agents/friday.json`, else None."""
