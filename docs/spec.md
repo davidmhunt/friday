@@ -404,12 +404,13 @@ Master-side refusals print a one-line reason and a fix on stderr.
 
 ## 8 The execute workflow
 
-`/friday:execute <id>` runs `workflows/execute.js` in the background in Claude Code (watch it with
+`/friday:execute <id> [--from-step N]` runs `workflows/execute.js` in the background in Claude Code (watch it with
 `/workflows`) or `workflows/execute.py` via `run_workflow` in Antigravity (invoked by
 `antigravity/skills/execute/SKILL.md` using `friday path workflows/execute.py`). Both implement the
-same state machine and run one agent at a time. In Claude Code, each friday command is run as its
+same state machine and run one agent at a time, except in Review when `reviewer_count > 1`
+(reviewers run in parallel). In Claude Code, each friday command is run as its
 own single Bash call so the repo's allow rules match it; in Antigravity, `workflows/execute.py` runs
-deterministic CLI commands (`start`, `parse`, `Verify`, `finish`, `land`) directly via
+deterministic CLI commands (`start`, `parse`, `commits`, `Verify`, `finish`, `land`) directly via
 `subprocess.run` and reserves `agent()` for implement (`model="pro"` on `[heavy]` steps), fix, and
 read-only `research` review (`model="pro"`).
 
@@ -417,8 +418,16 @@ read-only `research` review (`model="pro"`).
    then `friday parse <id> --json` on the merged branch, so a directive added or amended on Base is
    read from its current text. A parse failure runs `friday finish <id> --blocked` and stops.
    Nothing is committed.
-2. **Implement.** One `implementer` agent per step, in order; `[heavy]` steps run on Opus. A step
-   commits only if it changed tracked files, last line `Directive: <id>`. A step that needs a
+2. **Implement.** One `implementer` agent per step, in order; `[heavy]` steps run on Opus. Each
+   step commits with subject `<id> step N: <summary>` and last line `Directive: <id>`. A check-only
+   step (reproduces, measures or inspects without changing tracked files) appends its findings to
+   `runs/<id>/notes.md` (plain lines or `- ` bullets, never `#` headings) and may record completion
+   with `git commit --allow-empty` using the same `<id> step N: <summary>` subject and
+   `Directive: <id>` trailer. Before running steps, the workflow runs `friday commits <id> --json`
+   and auto-resumes by skipping any step `N` whose `<id> step N` subject (word-bounded,
+   case-insensitive on `step`) already appears in the directive's commits; if `friday commits` fails
+   or returns invalid JSON, all steps run. Passing `--from-step N` (an integer in `1..steps.length`)
+   bypasses auto-resume, skips steps `1..N-1`, and runs from step `N` onward. A step that needs a
    decision or fails stops the run as blocked.
 3. **Verify.** The `runner` agent runs `Verify` as one plain foreground Bash call with a 600000 ms
    timeout (never detached: no `setsid`, `nohup`, `&` or `run_in_background`). On failure an
@@ -427,10 +436,15 @@ read-only `research` review (`model="pro"`).
    made) the runner reports `ran: false` and the run blocks at once with `Verify not run: <reason>`
    (the denial text verbatim; `the Verify call returned no reason (check the hook output)` when it gave none),
    with no fix rounds; raise the timeout or narrow Verify. Skipped for `Deliverable: external`.
-4. **Review.** The `verifier` (Opus, read-only, fresh context) runs `friday commits <id>`, reviews
-   each commit and the touched files against the steps, `## Acceptance` and `## Out of scope`, and
-   reports every untracked commit as a gap. Real gaps get one fix round, then Verify and a second
-   review; gaps that remain block.
+4. **Review.** Runs `reviewer_count` independent `verifier` agents in parallel (default `1`,
+   configured in `.claude/friday.json`, section 11), each Opus, read-only, fresh context. When
+   `reviewer_focus` is configured, entry `i` is appended to reviewer `i`'s prompt as its focus area
+   (remaining reviewers review generally). Each reviewer runs `friday commits <id>`, reviews each
+   commit and the touched files against the steps, `## Acceptance` and `## Out of scope`, and
+   reports every untracked commit (and any post-start `plan` edit that changes the directive's goal,
+   steps, Verify, Rules or Allowed commands) as a gap. Gaps from all reviewers are merged; real gaps
+   get one fix round, then Verify and a second parallel review round (with the same `reviewer_count`
+   and `reviewer_focus`); gaps that remain block.
 5. **Land.** `friday finish <id> --verify ... --review ...` writes the record. Then by `Land`:
    - `goal`: `friday land <id>` pushes `friday/<goal>`. If this directive is `Accept: user`, the
      workflow stops at `awaiting review` and skips `land --goal`. Otherwise, if it was the last
@@ -443,7 +457,8 @@ read-only `research` review (`model="pro"`).
 
 Any stop sets `Status: blocked: <reason>` through `friday finish --blocked` and ends the run; work
 already committed stays. Fix or answer, run `friday unblock <id>`, and run `/friday:execute <id>`
-again.
+again (steps already committed with `<id> step N` subjects are skipped automatically, or pass
+`--from-step N` to start at a specific step).
 
 **When the goal's PR opens by itself.** At the end of the last directive of a goal, when that
 directive is `Land: goal` and `Accept: auto`, its Verify and review pass and the push succeeds (a
@@ -580,6 +595,8 @@ guards and pre-approval apply. A missing or unparsable file is read as empty.
 | `run_only` | tool names (`python`, `uv`, `cmake`, ...) that must be run through the wrapper | none |
 | `bash_file_io` | `deny`: the hook denies Bash file reads and writes the file tools cover (see the hook table); `allow` or absent changes nothing. `friday check` errors on another value; `load_config` reads it as `allow`. `friday init` prints it as an option | `allow` |
 | `rules` | list of strings: rules for every directive in the repo. `friday check` errors on a non-list or a non-string entry; `load_config` drops such values | none |
+| `reviewer_count` | integer >= 1 (not a boolean): number of independent `verifier` agents run in parallel during each Review round (section 8), also exposed by `friday parse <id> --json`. `friday check` errors on a non-integer or value < 1; `reviewer_config` falls back to `1` | `1` |
+| `reviewer_focus` | list of non-empty strings (at most `reviewer_count` entries): optional per-reviewer focus areas passed to reviewers `1..len(reviewer_focus)` in order, also exposed by `friday parse <id> --json`. `friday check` errors on a non-list, a non-string or blank entry, or more entries than `reviewer_count`; `reviewer_config` falls back to `[]` | `[]` |
 | `forge` | `github`, `gitlab` or `none`: overrides the forge friday infers from `origin` (see below). `friday check` errors on another value | inferred |
 | `hardware` | object: resource name -> list of regular expressions, each matched against every simple command of a Bash command (a line that cannot be split is matched whole). Simple commands that cannot run a device are skipped: `git` with subcommand `add`, `diff`, `log`, `status`, `show`, `blame`, `grep`, `rm`, `mv`, `restore`, `checkout` or `commit`. `friday check` warns on a pattern that also matches `git add <x>` or `echo <x>` for a literal sample `<x>` from the pattern (best effort). Write a script-path resource so only an execution matches, and exclude a dry run with a lookahead: `^(\\./\|bash\\s+\|sh\\s+)?tools/console_switch\\.sh\\b(?!.*--dry-run)` | none |
 | `hardware_approval` | object: resource name (a key of `hardware`) -> `command` or `session`. `session`: one approved command approves the resource for the rest of the session while it holds the lease. `friday check` errors on another value or an unknown resource; `load_config` ignores such entries | `command` for every resource |
