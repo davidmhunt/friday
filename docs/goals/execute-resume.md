@@ -1,5 +1,5 @@
 # execute-resume: Resume `/friday:execute` from committed steps and support configurable parallel reviewers (fixes #39)
-Status: approved
+Status: running
 Base: main
 Land: pr
 

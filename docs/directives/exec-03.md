@@ -1,5 +1,5 @@
 # exec-03: Config validation, `friday parse --json` fields, and step-commit matching for resume and reviewers
-Status: approved
+Status: done
 Goal: execute-resume
 Node: any
 Deliverable: code
@@ -21,3 +21,12 @@ Hardware: none
 - Documentation updates in `docs/spec.md` and `docs/workflow.md` (covered in `exec-05`).
 
 ## Log
+
+### 2026-12-18
+Commits:
+- fd94fd0 exec-03 step 1: validate reviewer_count and reviewer_focus and add reviewer_config helper
+- f53d817 exec-03 step 2: add committed_step_numbers helper
+- 5dc6158 exec-03 step 3: include reviewer_count and reviewer_focus in friday parse JSON
+- 8be4f7a exec-03 step 4: add unit tests for reviewer config, parse JSON, and step-commit matching
+Verify: Verify passed: uv run --with pytest --with pyyaml pytest -q tests/test_friday.py
+Independent review: no gaps
