@@ -333,13 +333,32 @@ const accept = Array.isArray(d.acceptance) && d.acceptance.length
 const verifyNote = external ? 'Verify was skipped (Deliverable external).' : 'Its Verify command already passes.'
 
 phase('Review')
-let review = await agent(
-  `Review friday directive ${id}: read ${directive}, then the change. Run \`friday commits ${id}\` (alone: ${ALONE}) and review each commit it lists with \`git show <sha>\` plus the current state of the files those commits touch. Any \`untracked\` line is a gap (a commit with no \`Directive: ${id}\` line that touches more than plan docs). A \`plan\` line is a plan edit made after the directive started; it is a gap if it changes this directive's goal, steps, Verify, Rules or Allowed commands. ${verifyNote} Deliverable: ${d.deliverable}. Report only gaps that affect correctness or the directive's stated requirements.\n\n${accept}${rulesBlock(d.rules)}${RULE_GAP(d.rules)}`,
-  { agentType: 'friday:verifier', schema: REVIEW, label: 'verifier', phase: 'Review' },
-)
+const reviewerCount = Number.isInteger(d.reviewer_count) && d.reviewer_count >= 1 ? d.reviewer_count : 1
+const reviewerFocus = Array.isArray(d.reviewer_focus) ? d.reviewer_focus.map(x => String(x || '').trim()) : []
+const verifierLabel = (i, round) => {
+  const base = reviewerCount === 1 ? 'verifier' : `verifier ${i + 1}/${reviewerCount}`
+  return round === 1 ? base : `${base} (2nd)`
+}
+const focusLine = i => (reviewerFocus[i] ? `\n\nFocus area for your review: ${reviewerFocus[i]}` : '')
+const runReviewRound = async (basePrompt, round) => {
+  const reviews = await Promise.all(
+    Array.from({ length: reviewerCount }, (_, i) => agent(
+      `${basePrompt}${focusLine(i)}`,
+      { agentType: 'friday:verifier', schema: REVIEW, label: verifierLabel(i, round), phase: 'Review' },
+    )),
+  )
+  const merged = []
+  for (const r of reviews) {
+    if (r) merged.push(...allGaps(r))
+  }
+  return merged
+}
+
+const firstPrompt = `Review friday directive ${id}: read ${directive}, then the change. Run \`friday commits ${id}\` (alone: ${ALONE}) and review each commit it lists with \`git show <sha>\` plus the current state of the files those commits touch. Any \`untracked\` line is a gap (a commit with no \`Directive: ${id}\` line that touches more than plan docs). A \`plan\` line is a plan edit made after the directive started; it is a gap if it changes this directive's goal, steps, Verify, Rules or Allowed commands. ${verifyNote} Deliverable: ${d.deliverable}. Report only gaps that affect correctness or the directive's stated requirements.\n\n${accept}${rulesBlock(d.rules)}${RULE_GAP(d.rules)}`
+const firstGaps = await runReviewRound(firstPrompt, 1)
 let reviewVerdict = 'no gaps'
-if (review && allGaps(review).length) {
-  const list = allGaps(review).map((g, i) => `${i + 1}. ${g.where}: ${g.problem} (evidence: ${g.evidence})`).join('\n')
+if (firstGaps.length) {
+  const list = firstGaps.map((g, i) => `${i + 1}. ${g.where}: ${g.problem} (evidence: ${g.evidence})`).join('\n')
   const fix = await agent(
     `An independent review of directive ${id} (${directive}) found these gaps:\n${list}\n\nFix each one that is real, within scope. If you disagree with one, leave it and explain why with evidence. Commit (last line \`Directive: ${id}\`).${rulesBlock(d.rules)}`,
     { agentType: 'friday:implementer', schema: STEP, label: 'fix review gaps', phase: 'Review' },
@@ -349,12 +368,10 @@ if (review && allGaps(review).length) {
     v = await verifyLoop(d, 'after review')
     if (!v.ok) return await block(v.why)
   }
-  review = await agent(
-    `Second review of friday directive ${id}. Earlier gaps:\n${list}\n\nRead ${directive}. Run \`friday commits ${id}\` (alone: ${ALONE}) and review each commit it lists with \`git show <sha>\` plus the current state of the files those commits touch. Any \`untracked\` line is a gap (a commit with no \`Directive: ${id}\` line that touches more than plan docs). A \`plan\` line is a plan edit made after the directive started; it is a gap if it changes this directive's goal, steps, Verify, Rules or Allowed commands. Report only gaps that still affect correctness or the stated requirements.\n\n${accept}${rulesBlock(d.rules)}${RULE_GAP(d.rules)}`,
-    { agentType: 'friday:verifier', schema: REVIEW, label: 'verifier (2nd)', phase: 'Review' },
-  )
-  if (review && allGaps(review).length) {
-    return await block(`review gaps remain: ${allGaps(review).map(g => `${g.where}: ${g.problem}`).join('; ')}`)
+  const secondPrompt = `Second review of friday directive ${id}. Earlier gaps:\n${list}\n\nRead ${directive}. Run \`friday commits ${id}\` (alone: ${ALONE}) and review each commit it lists with \`git show <sha>\` plus the current state of the files those commits touch. Any \`untracked\` line is a gap (a commit with no \`Directive: ${id}\` line that touches more than plan docs). A \`plan\` line is a plan edit made after the directive started; it is a gap if it changes this directive's goal, steps, Verify, Rules or Allowed commands. Report only gaps that still affect correctness or the stated requirements.\n\n${accept}${rulesBlock(d.rules)}${RULE_GAP(d.rules)}`
+  const secondGaps = await runReviewRound(secondPrompt, 2)
+  if (secondGaps.length) {
+    return await block(`review gaps remain: ${secondGaps.map(g => `${g.where}: ${g.problem}`).join('; ')}`)
   }
   reviewVerdict = `gaps fixed in second review: ${list.replace(/\n/g, ' ')}`
 }
