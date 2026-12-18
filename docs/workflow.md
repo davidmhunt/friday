@@ -23,20 +23,24 @@ The full rules are in [spec.md](spec.md); this page is the walkthrough.
    list; approve, amend or drop. Approved files are committed with `Status: approved`, once for the
    whole goal. If any directive has `## Allowed commands`, you run `friday approve --goal <g>` to publish
    the plan for pre-approval.
-3. **Execute.** `/friday:execute <id>` for the first directive; it runs a workflow in the background
+3. **Execute.** `/friday:execute <id> [--from-step N]` for the first directive; it runs a workflow in the background
    (`workflows/execute.js`, watch with `/workflows`, in Claude Code; `workflows/execute.py` via
    `run_workflow` in Antigravity):
    - **Prepare**: `friday start <id> --no-gate` switches to the goal branch `friday/<goal>` (created
      from Base on the first directive), merges Base in, and commits nothing.
-   - **Implement**: one `implementer` per step, in order; `[heavy]` steps run on Opus (or `pro` in Antigravity).
+   - **Implement**: one `implementer` per step, in order; `[heavy]` steps run on Opus (or `pro` in
+     Antigravity). On resume, steps already committed with `<id> step N` subjects are skipped
+     automatically, or pass `--from-step N` to start at a specific step (see [spec.md](spec.md)
+     section 8).
    - **Verify**: runs the Verify command as one plain foreground call (via `runner` in Claude Code,
      or directly via `subprocess.run` in Antigravity); on failure an
      implementer fixes the root cause and it runs again, up to 4 rounds or until the same failure
      repeats twice. A Verify that never ran blocks at once as `Verify not run: <reason>`, with no
      fix rounds.
-   - **Review**: the read-only verifier (Opus / `pro`, fresh context) checks the directive's commits
-     (`friday commits <id>`) against the directive; real gaps get one fix round, then Verify and
-     review again.
+   - **Review**: `reviewer_count` independent read-only verifiers (default `1`, optionally focused
+     via `reviewer_focus` in `.claude/friday.json`; see [spec.md](spec.md) sections 8 and 11) check
+     the directive's commits (`friday commits <id>`) against the directive in parallel; merged real
+     gaps get one fix round, then Verify and another parallel review round.
    - **Land**: `friday finish <id>` writes the record, then `friday land <id>` pushes the goal
      branch (`Land: goal`; no PR yet). With `Land: pr` it pushes `friday/<id>` and opens that
      directive's own PR; with `Land: none` it pushes nothing.
@@ -60,7 +64,8 @@ continue, and you open the `## Review` bullets and run `friday accept <id>` (or
 `friday accept <id> --reject REASON`). Agents cannot run it. Likewise only you run
 `friday approve --goal <g>`, which publishes the plan's `## Allowed commands` for pre-approval.
 
-The workflow runs one agent at a time. Claude Code also caps any workflow at min(16, CPUs - 2)
+The workflow runs one agent at a time, except in Review when `reviewer_count > 1` (reviewers run in
+parallel; see [spec.md](spec.md) sections 8 and 11). Claude Code also caps any workflow at min(16, CPUs - 2)
 agents at once. For Claude Code, allow the `friday` commands in the project's `.claude/settings.json`
 (`friday init` does) so the workflow doesn't wait on a prompt for its own bookkeeping.
 
@@ -128,9 +133,11 @@ A directive adds as few commits to its goal branch as the work needs:
 
 - `friday start` commits nothing; it prints `base <sha>`. The directive file keeps `Status: approved`
   while it runs.
-- A step commits only when it changed tracked files (code, docs, data, configs), with the last
-  line `Directive: <id>`. A step that only reproduces, measures or inspects appends its findings
-  to the untracked `runs/<id>/notes.md` and commits nothing. Add `runs/` to `.gitignore`.
+- Each step commits with subject `<id> step N: <summary>` and last line `Directive: <id>`. A
+  check-only step (reproduces, measures or inspects without changing tracked files) appends its
+  findings to the untracked `runs/<id>/notes.md` (plain lines or `- ` bullets, never `#` headings)
+  and may record completion with `git commit --allow-empty` using the same subject and
+  `Directive: <id>` trailer (see [spec.md](spec.md) section 8). Add `runs/` to `.gitignore`.
 - `friday finish <id>` writes the record in one commit (`<id>: record results` or `<id>: blocked`):
   Status, the Log entry (commits, the notes, the Verify line, the independent review). The
   workflow passes Verify and review results to that single call.
@@ -155,7 +162,9 @@ or Settings -> General -> Pull Requests. friday does not change repo settings; y
 
 In each case the directive gets `Status: blocked: <reason>` and a Log entry. Fix or answer, then
 run `friday unblock <id>` (Status back to `approved` with a Log line, one commit; a blocked goal goes
-back to `running`) and `/friday:execute <id>` again; work already committed on the branch stays. Do
+back to `running`) and `/friday:execute <id>` again; work already committed on the branch stays and
+steps already committed with `<id> step N` subjects are skipped automatically (or pass
+`--from-step N` to start at a specific step; see [spec.md](spec.md) section 8). Do
 not edit Status by hand. For a dispatched goal use
 `friday dispatch --goal <g> --resume --unblock <id>`.
 
