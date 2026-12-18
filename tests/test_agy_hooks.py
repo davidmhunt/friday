@@ -50,19 +50,23 @@ Test goal.
 """
 
 
-def _env(tmp_path, dispatched=False):
-    env = {k: v for k, v in os.environ.items() if k not in ("FRIDAY_DISPATCHED_FROM", "TMUX")}
+def _env(tmp_path, dispatched=False, extra=None):
+    env = {k: v for k, v in os.environ.items()
+           if k not in ("FRIDAY_DISPATCHED_FROM", "TMUX", "FRIDAY_STOP_GATE", "FRIDAY_SESSION_ID")}
     env["XDG_STATE_HOME"] = str(tmp_path / "state")
     env["HOME"] = str(tmp_path)
     if dispatched:
         env["FRIDAY_DISPATCHED_FROM"] = "laptop"
+    if extra:
+        env.update(extra)
     return env
 
 
-def _run_hook(event, payload, tmp_path, dispatched=False, via_cli=False):
+def _run_hook(event, payload, tmp_path, dispatched=False, via_cli=False, extra_env=None):
     cmd = [sys.executable, str(FRIDAY), "hook", event] if via_cli else [sys.executable, str(HOOK), event]
     raw = payload if isinstance(payload, str) else json.dumps(payload)
-    return subprocess.run(cmd, input=raw, capture_output=True, text=True, env=_env(tmp_path, dispatched=dispatched))
+    return subprocess.run(cmd, input=raw, capture_output=True, text=True,
+                          env=_env(tmp_path, dispatched=dispatched, extra=extra_env))
 
 
 def _agy_pretool_payload(cwd, cmd, root_id="root-1", conv_id="conv-1", tool="run_command"):
@@ -370,6 +374,100 @@ def test_agy_stop_gate_allows_on_pass_none_or_abort(tmp_path, verify, reason):
     r = _run_hook("stop", payload, tmp_path)
     assert r.returncode == 0, r.stderr
     assert json.loads(r.stdout) == {"decision": "allow"}
+
+
+def test_agy_posttool_stamps_session_on_friday_start(tmp_path):
+    repo = _stop_repo(tmp_path, "false")
+    assert "session" not in fc.read_marker(repo)
+
+    r = _run_hook("posttool", _agy_posttool_payload(repo, "friday start agy-01",
+                                                    root_id="root-owner", conv_id="conv-1"), tmp_path)
+    assert r.returncode == 0 and r.stdout == ""
+    assert fc.read_marker(repo)["session"] == "agy:root-owner"
+
+    # Also resolves `cd <repo> && friday start ...` from another directory
+    fc.write_marker(repo, {"id": "agy-01"})
+    r = _run_hook("posttool", _agy_posttool_payload(tmp_path, f"cd {repo} && friday start agy-01",
+                                                    root_id="root-cd", conv_id="conv-2"), tmp_path)
+    assert r.returncode == 0 and r.stdout == ""
+    assert fc.read_marker(repo)["session"] == "agy:root-cd"
+
+
+def test_agy_stop_gate_session_scoping_bystander_and_owner_cap(tmp_path):
+    repo = _stop_repo(tmp_path, "touch verify-ran.txt && false")
+    fc.write_marker(repo, {"id": "agy-01", "session": "agy:root-owner"})
+    git_dir = fc.git_dir(repo)
+    owner_counter = git_dir / "friday-stop-blocks-agy_root-owner"
+
+    # Owner attempt 1 -> continue, Verify ran, owner counter incremented
+    owner_payload = {"hookEventName": "Stop", "rootConversationId": "root-owner",
+                     "conversationId": "conv-1", "terminationReason": "NO_TOOL_CALL", "cwd": str(repo)}
+    r = _run_hook("stop", owner_payload, tmp_path)
+    assert r.returncode == 0, r.stderr
+    out = json.loads(r.stdout)
+    assert out["decision"] == "continue" and f"attempt 1/{hook.MAX_STOP_BLOCKS}" in out["reason"]
+    assert (repo / "verify-ran.txt").exists()
+    assert owner_counter.read_text() == "1"
+    (repo / "verify-ran.txt").unlink()
+
+    # Bystander Agy session -> allowed immediately without running Verify or touching owner counter
+    bystander_agy = {"hookEventName": "Stop", "rootConversationId": "root-other",
+                     "conversationId": "conv-other", "terminationReason": "NO_TOOL_CALL", "cwd": str(repo)}
+    r = _run_hook("stop", bystander_agy, tmp_path)
+    assert r.returncode == 0 and json.loads(r.stdout) == {"decision": "allow"}
+    assert not (repo / "verify-ran.txt").exists()
+    assert owner_counter.read_text() == "1"
+    assert not (git_dir / "friday-stop-blocks-agy_root-other").exists()
+
+    # Bystander Claude session (even with the same raw UUID) -> allowed without running Verify
+    r = _run_hook("stop", {"cwd": str(repo), "session_id": "root-owner"}, tmp_path)
+    assert r.returncode == 0 and r.stdout.strip() == ""
+    assert not (repo / "verify-ran.txt").exists()
+    assert owner_counter.read_text() == "1"
+
+    # Subagent sharing owner rootConversationId shares owner gate + counter; caps at 3 attempts
+    subagent_payload = {**owner_payload, "conversationId": "sub-99"}
+    for attempt in range(2, hook.MAX_STOP_BLOCKS + 1):
+        r = _run_hook("stop", subagent_payload, tmp_path)
+        out = json.loads(r.stdout)
+        assert out["decision"] == "continue" and f"attempt {attempt}/{hook.MAX_STOP_BLOCKS}" in out["reason"]
+
+    r = _run_hook("stop", owner_payload, tmp_path)
+    assert r.returncode == 0 and json.loads(r.stdout) == {"decision": "allow"}
+
+
+def test_agy_stop_gate_env_opt_out(tmp_path):
+    repo = _stop_repo(tmp_path, "touch verify-ran.txt && false")
+    fc.write_marker(repo, {"id": "agy-01", "session": "agy:root-1"})
+    payload = {"hookEventName": "Stop", "rootConversationId": "root-1",
+               "terminationReason": "NO_TOOL_CALL", "cwd": str(repo)}
+    for val in ("0", "false", "no"):
+        r = _run_hook("stop", payload, tmp_path, extra_env={"FRIDAY_STOP_GATE": val})
+        assert r.returncode == 0 and json.loads(r.stdout) == {"decision": "allow"}
+    assert not (repo / "verify-ran.txt").exists()
+    assert list(fc.git_dir(repo).glob("friday-stop-blocks*")) == []
+
+
+def test_agy_stop_gate_backwards_compat_no_session_and_counter_isolation(tmp_path):
+    repo = _stop_repo(tmp_path, "false")
+    assert "session" not in fc.read_marker(repo)
+    git_dir = fc.git_dir(repo)
+
+    p1 = {"hookEventName": "Stop", "rootConversationId": "r1",
+          "terminationReason": "NO_TOOL_CALL", "cwd": str(repo)}
+    p2 = {"hookEventName": "Stop", "rootConversationId": "r2",
+          "terminationReason": "NO_TOOL_CALL", "cwd": str(repo)}
+
+    for _ in range(hook.MAX_STOP_BLOCKS):
+        assert json.loads(_run_hook("stop", p1, tmp_path).stdout)["decision"] == "continue"
+    assert (git_dir / "friday-stop-blocks-agy_r1").read_text() == str(hook.MAX_STOP_BLOCKS)
+    assert json.loads(_run_hook("stop", p1, tmp_path).stdout) == {"decision": "allow"}
+    assert not (git_dir / "friday-stop-blocks-agy_r1").exists()
+
+    # Second session still gated on its own attempt 1/3
+    out2 = json.loads(_run_hook("stop", p2, tmp_path).stdout)
+    assert out2["decision"] == "continue" and f"attempt 1/{hook.MAX_STOP_BLOCKS}" in out2["reason"]
+    assert (git_dir / "friday-stop-blocks-agy_r2").read_text() == "1"
 
 
 # ------------------------------------------------------------------ Agy waiting markers
