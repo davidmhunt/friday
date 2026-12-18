@@ -1267,9 +1267,13 @@ def write_marker(cwd: Path | str, data: dict) -> None:
 
 
 def clear_marker(cwd: Path | str) -> None:
-    p = marker_path(cwd)
-    if p and p.exists():
-        p.unlink()
+    g = git_dir(cwd)
+    if not g:
+        return
+    (g / "friday-active").unlink(missing_ok=True)
+    for counter in g.glob("friday-stop-blocks*"):
+        if counter.is_file() or counter.is_symlink():
+            counter.unlink(missing_ok=True)
 
 
 # ---------------------------------------------------------------- shell parsing
