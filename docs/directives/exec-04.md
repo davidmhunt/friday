@@ -1,5 +1,5 @@
 # exec-04: Resume from committed steps, `--from-step N`, and parallel reviewers in `workflows/execute.js` and `workflows/execute.py`
-Status: approved
+Status: done
 Goal: execute-resume
 Node: any
 Deliverable: code
@@ -21,3 +21,13 @@ Both `workflows/execute.js` (Claude Code) and `workflows/execute.py` (Antigravit
 - Spec and documentation updates (done in `exec-05`).
 
 ## Log
+
+### 2026-12-18
+Commits:
+- 5bcce38 exec-04 step 1: support --from-step and commit-based step resume in execute.js
+- db24579 exec-04 step 2: run parallel reviewers with optional focus in execute.js
+- 607554f exec-04 step 3: parity for step resume, --from-step, and parallel reviewers in execute.py
+- 4f25c7c exec-04 step 4: add resume, --from-step, and parallel reviewer tests
+- ebb1198 exec-04: scan runReviewRound prompts and friday commits in test_execute_prompts.py
+Verify: Verify passed: uv run --with pytest --with pyyaml pytest -q tests/test_friday.py tests/test_execute_py.py
+Independent review: gaps fixed in second review: 1. tests/test_execute_prompts.py:31-36,188-193 (caused by workflows/execute.js:345,357,371): Step 2 refactored the two review prompts out of inline 'agent(''...'')' calls, breaking 'tests/test_execute_prompts.py::test_both_review_prompts_explain_plan_lines' and causing '_agent_prompts()' to silently stop checking both review prompts (uncaught because exec-04's Verify command only runs 'tests/test_friday.py' and 'tests/test_execute_py.py'). (evidence: Commit 5bcce387 edited tests/test_execute_prompts.py:189 to match ''friday commits '{id}''''', and commit db245793 moved both review prompts into 'const firstPrompt' (workflows/execute.js:357) and 'const secondPrompt' (workflows/execute.js:371) passed to 'runReviewRound', whose 'agent()' call at workflows/execute.js:345 is ''agent(''{basePrompt}'{focusLine(i)}', ...)''. Executing 'test_execute_prompts.test_both_review_prompts_explain_plan_lines()' raises AssertionError at tests/test_execute_prompts.py:190 ('assert len(reviews) == 2'; '_agent_prompts()' returns 0 review prompts because its regex ''bagent'('s*'' only captures inline template literals). 'test_every_friday_prompt_references_alone' and 'test_no_prompt_asks_for_an_echoed_exit_code' also rely on '_agent_prompts()' and therefore no longer scan 'firstPrompt' or 'secondPrompt'.)
