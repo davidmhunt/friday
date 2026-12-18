@@ -25,7 +25,7 @@ Work is a **goal**, split into **directives**, split into **steps**.
 |---|---|---|---|---|
 | Goal | `docs/goals/<goal>.md` | `friday/<goal>` | every directive is `done` and reverified | one PR into its Base, by `friday land --goal <g>` |
 | Directive | `docs/directives/<id>.md` | the goal branch; `friday/<id>` when `Land: pr` | its `Verify:` command passes and an independent verifier agrees with its steps and `## Acceptance` | commits on the goal branch (`Land: goal`), its own PR (`pr`), nothing (`none`) |
-| Step | a numbered item of `## Steps` | the goal branch | covered by the directive's Verify | one commit, only if tracked files changed |
+| Step | a numbered item of `## Steps` | the goal branch | covered by the directive's Verify | one commit (check-only steps may use `--allow-empty` or commit nothing) |
 
 - A goal is one user-visible capability (typically 3 to 10 directives), one branch and one PR. It
   may span several planning runs (`/friday:plan`): while its PR is open, related work, follow-ups
@@ -38,9 +38,10 @@ Work is a **goal**, split into **directives**, split into **steps**.
   verified and reviewed, and a **Land** field that decides what is pushed.
 - Every commit made during a directive ends with the line `Directive: <id>`. `friday finish`
   adds one record commit per directive (Status and Log).
-- A directive that only reproduces, measures or inspects commits nothing: it appends to the
-  untracked `runs/<id>/notes.md` (keep `runs/` in `.gitignore`), and `friday finish` copies the
-  notes into the Log.
+- A step or directive that only reproduces, measures or inspects (no tracked file changes) appends
+  to the untracked `runs/<id>/notes.md` (keep `runs/` in `.gitignore`), and `friday finish` copies
+  the notes into the Log; check-only steps may still record completion with
+  `git commit --allow-empty` (section 8) or commit nothing.
 - Squash-merging the goal's PR is recommended (one commit on Base per goal); friday never changes
   repository settings.
 
@@ -186,7 +187,8 @@ id, or an id with no directive file whose `Goal:` names this goal, is an error.
 
 - `results/<id>.json`, tracked, by `friday result write`: metrics, each file's `sha256` and size,
   the command, `commit` (HEAD), `dirty`, `node`, `time`.
-- `runs/<id>/notes.md`, untracked: a step's findings when it commits nothing.
+- `runs/<id>/notes.md`, untracked: a check-only step's findings (no tracked file changes, whether
+  or not it records an empty commit).
 - `<git dir>/friday-active`, per worktree, never committed: the active marker (`id`, `host`,
   `started`, `gate`, `base`, `goal_base`), written by `friday start`, removed by `friday finish`.
 - `~/.local/state/friday/leases/<resource>.json`: hardware leases (section 9.3).
