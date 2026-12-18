@@ -67,6 +67,7 @@ def _run_scenario(
     parse_exit: int = 0,
     parse_stdout: str | None = None,
     start_res: dict[str, Any] | None = None,
+    commits_res: dict[str, Any] | None = None,
     finish_res: dict[str, Any] | None = None,
     land_res: dict[str, Any] | None = None,
     land_goal_res: dict[str, Any] | None = None,
@@ -110,6 +111,11 @@ def _run_scenario(
         if sub == "parse":
             out = json.dumps(parsed_obj) if parse_stdout is None else parse_stdout
             return {"exit_code": parse_exit, "stdout": out, "stderr": "", "output": out}
+        if sub == "commits":
+            if commits_res is not None:
+                return commits_res
+            empty = json.dumps({"base": "main", "commits": [], "untracked": [], "plan": []})
+            return {"exit_code": 3, "stdout": empty, "stderr": "", "output": empty}
         if sub == "finish":
             return finish_res if finish_res is not None else {"exit_code": 0, "stdout": "c4\n", "stderr": "", "output": "c4"}
         if sub == "land":
