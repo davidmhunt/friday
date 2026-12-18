@@ -1435,3 +1435,107 @@ def test_land_goal_refuses_undone_any_land_and_reverifies_all(done_goal):
     _git(repo, "commit", "-qam", "undo")
     r = cli(repo, "land", "--goal", "core")
     assert r.returncode == 7 and "core-02" in r.stderr
+
+
+# ---------------------------------------------------------------- exec-03: reviewer config, parse --json, step-commit matching
+def test_reviewer_config_defaults_and_valid(tmp_path):
+    assert fc.reviewer_config(tmp_path) == {"reviewer_count": 1, "reviewer_focus": []}
+    assert fc.config_issues(tmp_path) == []
+
+    cfg = tmp_path / ".claude" / "friday.json"
+    cfg.parent.mkdir()
+    cfg.write_text(json.dumps({"forge": "github"}))
+    assert fc.reviewer_config(tmp_path) == {"reviewer_count": 1, "reviewer_focus": []}
+    assert fc.config_issues(tmp_path) == []
+
+    cfg.write_text(json.dumps({"reviewer_count": 3, "reviewer_focus": [" correctness ", "tests"]}))
+    assert fc.config_issues(tmp_path) == []
+    assert fc.reviewer_config(tmp_path) == {"reviewer_count": 3, "reviewer_focus": ["correctness", "tests"]}
+
+    cfg.write_text(json.dumps({"reviewer_focus": ["edge cases"]}))
+    assert fc.config_issues(tmp_path) == []
+    assert fc.reviewer_config(tmp_path) == {"reviewer_count": 1, "reviewer_focus": ["edge cases"]}
+
+
+@pytest.mark.parametrize("bad_count", [0, -2, True, False, 1.5, "2", None])
+def test_reviewer_count_validation_rejects_invalid(tmp_path, bad_count):
+    cfg = tmp_path / ".claude" / "friday.json"
+    cfg.parent.mkdir()
+    cfg.write_text(json.dumps({"reviewer_count": bad_count}))
+    issues = fc.config_issues(tmp_path)
+    assert _has(issues, "error", "reviewer_count")
+    assert fc.reviewer_config(tmp_path) == {"reviewer_count": 1, "reviewer_focus": []}
+
+
+@pytest.mark.parametrize("payload,needle", [
+    ({"reviewer_count": 2, "reviewer_focus": "security"}, "reviewer_focus must be a list"),
+    ({"reviewer_count": 2, "reviewer_focus": [""]}, "reviewer_focus must be a list"),
+    ({"reviewer_count": 2, "reviewer_focus": ["   "]}, "reviewer_focus must be a list"),
+    ({"reviewer_count": 2, "reviewer_focus": [123]}, "reviewer_focus must be a list"),
+    ({"reviewer_count": 2, "reviewer_focus": ["a", "b", "c"]}, "<= reviewer_count (2)"),
+    ({"reviewer_focus": ["a", "b"]}, "<= reviewer_count (1)"),
+])
+def test_reviewer_focus_validation_rejects_invalid(tmp_path, payload, needle):
+    cfg = tmp_path / ".claude" / "friday.json"
+    cfg.parent.mkdir()
+    cfg.write_text(json.dumps(payload))
+    issues = fc.config_issues(tmp_path)
+    assert _has(issues, "error", needle)
+    rc = fc.reviewer_config(tmp_path)
+    assert rc["reviewer_focus"] == []
+    assert rc["reviewer_count"] == payload.get("reviewer_count", 1)
+
+
+def test_parse_directive_json_reviewer_fields(grepo):
+    r = cli(grepo, "parse", "core-02", "--json")
+    assert r.returncode == 0, r.stderr
+    d = json.loads(r.stdout)
+    assert d["reviewer_count"] == 1 and d["reviewer_focus"] == []
+
+    (grepo / ".claude" / "friday.json").write_text(json.dumps({
+        "forge": "github",
+        "reviewer_count": 3,
+        "reviewer_focus": ["correctness", "tests"],
+    }))
+    r = cli(grepo, "parse", "core-02", "--json")
+    assert r.returncode == 0, r.stderr
+    d = json.loads(r.stdout)
+    assert d["reviewer_count"] == 3 and d["reviewer_focus"] == ["correctness", "tests"]
+
+
+def test_committed_step_numbers_matching():
+    commits = [
+        ("aaa", "core-01 step 1: first"),
+        ("bbb", "core-01 STEP 3: non-contiguous uppercase"),
+        ("ccc", "core-01 Step 10: tenth step"),
+        ("ddd", "core-02 step 2: other directive"),
+        ("eee", "my-core-01 step 4: prefixed directive"),
+        ("fff", "core-010 step 5: different directive id"),
+        ("ggg", "core-01 step 6a: non-word-bounded"),
+        ("hhh", "core-01 step 0: zero ignored"),
+    ]
+    assert fc.committed_step_numbers(commits, "core-01") == {1, 3, 10}
+    assert fc.committed_step_numbers([{"sha": "111", "subject": "core-01 step 10: only ten"}], "core-01") == {10}
+    assert fc.committed_step_numbers(["core-01 step 2: plain string", "core-01 step 5: fifth"], "core-01") == {2, 5}
+    assert fc.committed_step_numbers(commits, "") == set()
+
+
+def test_empty_commit_appears_in_friday_commits_json(grepo2):
+    assert cli(grepo2, "start", "core-01").returncode == 0
+    _git(grepo2, "commit", "--allow-empty", "--no-verify", "-qm", "core-01 step 1: check only\n\nDirective: core-01")
+    empty_sha = _git(grepo2, "rev-parse", "HEAD")
+    (grepo2 / "work.txt").write_text("ok\n")
+    _git(grepo2, "add", "work.txt")
+    _git(grepo2, "commit", "--no-verify", "-qm", "core-01 step 3: add work\n\nDirective: core-01")
+    work_sha = _git(grepo2, "rev-parse", "HEAD")
+
+    r = cli(grepo2, "commits", "core-01", "--json")
+    assert r.returncode == 0, r.stderr
+    data = json.loads(r.stdout)
+    by_sha = {c["sha"]: c["subject"] for c in data["commits"]}
+    assert by_sha == {
+        empty_sha: "core-01 step 1: check only",
+        work_sha: "core-01 step 3: add work",
+    }
+    assert data["plan"] == [] and data["untracked"] == []
+    assert fc.committed_step_numbers(data["commits"], "core-01") == {1, 3}
