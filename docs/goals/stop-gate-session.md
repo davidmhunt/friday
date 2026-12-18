@@ -1,5 +1,5 @@
 # stop-gate-session: Scope the Stop Verify gate and counter to the executing session (fixes #41)
-Status: running
+Status: done
 Base: main
 Land: pr
 
@@ -10,3 +10,4 @@ The Stop hook's Verify gate in `hooks/friday_hook.py` only runs for the session 
 1. hook-02: Session-scoped Stop Verify gate, per-session block counter, `FRIDAY_STOP_GATE=0` opt-out, tests, and spec update
 
 ## Log
+- 2026-12-18: Landed: 1 directive(s) reverified on friday/stop-gate-session; PR into main.
