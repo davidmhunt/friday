@@ -8,7 +8,8 @@
                                     --every N (>= 5 s) repeats until SIGTERM/SIGINT
   friday init                       write the friday allow rules into this repo's .claude/settings.json
   friday new <loop>                 print the next free directive id for a loop (e.g. core -> core-04)
-  friday start <id> [--no-gate]     checks, goal order, switch to friday/<goal> (friday/<id> for Land pr), write the marker (commits nothing)
+  friday start <id> [--no-gate] [--session ID]
+                                    checks, goal order, switch to friday/<goal> (friday/<id> for Land pr), write the marker (commits nothing)
   friday verify [<id>]              run the directive's Verify command (default: the active one)
   friday finish <id> [--verify T] [--review T] [--base SHA] [--blocked R]
                                     append the Log entry, Status -> done (blocked: R; awaiting review with Accept: user), one commit, clear the marker
@@ -522,8 +523,12 @@ def cmd_start(a) -> int:
         sf.parent.mkdir(parents=True, exist_ok=True)
         sf.write_text(_run(["git", "rev-parse", "HEAD"], root).stdout.strip() + "\n")
     _install_hook(root)
-    fc.write_marker(Path.cwd(), {"id": a.id, "started": time.time(), "host": socket.gethostname(),
-                                 "gate": not a.no_gate, "base": base, "goal_base": goal["base"]})
+    marker = {"id": a.id, "started": time.time(), "host": socket.gethostname(),
+              "gate": not a.no_gate, "base": base, "goal_base": goal["base"]}
+    session = (getattr(a, "session", None) or os.environ.get("FRIDAY_SESSION_ID") or "").strip()
+    if session:
+        marker["session"] = session
+    fc.write_marker(Path.cwd(), marker)
     print(f"base {base}")
     if _run(["git", "check-ignore", "-q", f"runs/{a.id}/notes.md"], root).returncode != 0:
         print("friday: warning: runs/ is not gitignored; add the line `runs/` to .gitignore "
@@ -2654,7 +2659,7 @@ def main() -> int:
     s = sub.add_parser("status"); s.add_argument("--json", action="store_true"); s.add_argument("--push", action="store_true"); s.add_argument("--every", type=int, metavar="N"); s.add_argument("--to", metavar="URL"); s.add_argument("--node", metavar="NAME"); s.set_defaults(f=cmd_status)
     s = sub.add_parser("init"); s.set_defaults(f=cmd_init)
     s = sub.add_parser("new"); s.add_argument("loop"); s.set_defaults(f=cmd_new)
-    s = sub.add_parser("start"); s.add_argument("id"); s.add_argument("--no-gate", action="store_true"); s.set_defaults(f=cmd_start)
+    s = sub.add_parser("start"); s.add_argument("id"); s.add_argument("--no-gate", action="store_true"); s.add_argument("--session", metavar="ID"); s.set_defaults(f=cmd_start)
     s = sub.add_parser("verify"); s.add_argument("id", nargs="?"); s.set_defaults(f=cmd_verify)
     s = sub.add_parser("finish"); s.add_argument("id"); s.add_argument("--verify", metavar="TEXT"); s.add_argument("--review", metavar="TEXT"); s.add_argument("--base"); s.add_argument("--blocked", metavar="REASON"); s.set_defaults(f=cmd_finish)
     s = sub.add_parser("accept"); s.add_argument("id"); s.add_argument("--note", metavar="TEXT"); s.add_argument("--reject", metavar="REASON"); s.set_defaults(f=cmd_accept)

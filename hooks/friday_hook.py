@@ -2,11 +2,12 @@
 """friday's hooks: one script, one subcommand per event. Standard library only.
 
   pretool      PreToolUse on Bash/run_command: deny list, ./run enforcement, no commits on main, hardware gate
-  stop         Stop: while a directive is active in this worktree, its Verify: must pass
+  stop         Stop: while a directive is active in this worktree, its Verify: must pass for the owning session
   session-end  SessionEnd: release this session's hardware leases
   notification Notification: a friday session stopped on a prompt; record it for status and the dash
   waiting-clear PreToolUse/PostToolUse/UserPromptSubmit: the session moved on; drop that record
-  posttool     PostToolUse on Bash/run_command: record session approval of a hardware resource; on
+  posttool     PostToolUse on Bash/run_command: record session approval of a hardware resource and stamp
+               the active marker's session on `friday start`; on
                Write|Edit|MultiEdit/write_file|edit_file: a goal/directive file's own format errors go
                back to the model (stderr+exit 2 on Claude; overwriteResult JSON+exit 0 on Antigravity);
                warnings and clean files are silent
@@ -364,6 +365,72 @@ def record_session_approval(payload: dict) -> None:
             fc.take_lease(resource, session, holder.get("note", ""), approved=True)
 
 
+def _friday_start_id(argv: list[str]) -> tuple[bool, str]:
+    """Return (True, directive_id_or_empty) when argv invokes `friday start ...`."""
+    if not argv:
+        return False, ""
+    head = Path(argv[0]).name
+    if head in ("friday", "friday.py"):
+        idx = 0
+    elif head.startswith("python") or head == "uv":
+        idx = next((i for i, a in enumerate(argv[1:], 1) if Path(a).name in ("friday", "friday.py")), -1)
+        if idx < 0:
+            return False, ""
+    else:
+        return False, ""
+    rest = argv[idx + 1:]
+    sub_idx = next((i for i, a in enumerate(rest) if not a.startswith("-")), -1)
+    if sub_idx < 0 or rest[sub_idx] != "start":
+        return False, ""
+    did = ""
+    skip = False
+    for a in rest[sub_idx + 1:]:
+        if skip:
+            skip = False
+            continue
+        if a == "--session":
+            skip = True
+            continue
+        if a.startswith("-"):
+            continue
+        did = a
+        break
+    return True, did
+
+
+def record_start_session(payload: dict) -> None:
+    """PostToolUse on Bash/run_command: when the command ran `friday start`, stamp this session's
+    id onto the target worktree's active marker so the Stop gate only gates the owning session."""
+    sid = _session_id(payload)
+    cmd = _tool_cmd(payload)
+    if not sid or not cmd:
+        return
+    here = _cwd(payload)
+    for simple in fc.split_commands(cmd):
+        argv = fc.argv_of(simple)
+        if not argv:
+            continue
+        if argv[0] == "cd":
+            args = argv[1:]
+            while args and args[0] in ("-L", "-P", "-e", "-@"):
+                args = args[1:]
+            if args and args[0] == "--":
+                args = args[1:]
+            if args and args[0] != "-":
+                here = here / Path(args[0]).expanduser()
+            continue
+        is_start, did = _friday_start_id(argv)
+        if not is_start:
+            continue
+        marker = fc.read_marker(here)
+        if not marker or marker.get("session"):
+            continue
+        if did and marker.get("id") != did:
+            continue
+        marker["session"] = sid
+        fc.write_marker(here, marker)
+
+
 _GIT_NO_RUN = {"add", "diff", "log", "status", "show", "blame", "grep", "rm", "mv", "restore", "checkout", "commit"}
 
 
@@ -704,6 +771,12 @@ def pretool(payload: dict) -> None:
 
 # ------------------------------------------------------------------ stop gate
 MAX_STOP_BLOCKS = 3
+_STOP_GATE_OFF = frozenset({"0", "false", "no"})
+
+
+def _stop_counter_path(git_dir: Path, session_id: str) -> Path:
+    safe = re.sub(r"[^A-Za-z0-9_-]+", "_", session_id).strip("_")
+    return git_dir / (f"friday-stop-blocks-{safe}" if safe else "friday-stop-blocks")
 
 
 def _emit_stop_allow(agy: bool, system_message: str | None = None) -> None:
@@ -721,9 +794,17 @@ def stop(payload: dict) -> None:
             fc.release_leases(session=sid)
         _emit_stop_allow(agy)
         return
+    if os.environ.get("FRIDAY_STOP_GATE", "").strip().lower() in _STOP_GATE_OFF:
+        _emit_stop_allow(agy)
+        return
     cwd = _cwd(payload)
     marker = fc.read_marker(cwd)
     if not marker or not marker.get("gate", True):
+        _emit_stop_allow(agy)
+        return
+    sid = _session_id(payload)
+    owner = marker.get("session")
+    if isinstance(owner, str) and owner and owner != sid:
         _emit_stop_allow(agy)
         return
     if payload.get("background_tasks"):        # a workflow or job is still running: not done yet
@@ -737,7 +818,7 @@ def stop(payload: dict) -> None:
     if d["verify"].strip().lower() == "none":
         _emit_stop_allow(agy, f"friday: Verify for {marker['id']} is none, not run.")
         return
-    counter = fc.git_dir(cwd) / "friday-stop-blocks"
+    counter = _stop_counter_path(fc.git_dir(cwd), sid)
     try:
         out = subprocess.run(d["verify"], shell=True, cwd=root, capture_output=True, text=True, timeout=1800)
         ok, tail = out.returncode == 0, (out.stdout + out.stderr)[-4000:]
@@ -850,6 +931,7 @@ def posttool(payload: dict) -> int:
     waiting_clear(payload)
     if _is_shell_tool(payload):
         record_session_approval(payload)
+        record_start_session(payload)
         return 0
     fp = _tool_path(payload)
     if not _is_edit_tool(payload) or not fp:

@@ -88,8 +88,9 @@ def pre(repo, cmd, session="s1"):
     return (r["hookSpecificOutput"]["permissionDecision"], r["hookSpecificOutput"]["permissionDecisionReason"]) if r else (None, "")
 
 
-def cli(repo, *args):
-    return subprocess.run([sys.executable, str(CLI), *args], cwd=repo, capture_output=True, text=True)
+def cli(repo, *args, env=None):
+    run_env = {**os.environ, **env} if env else None
+    return subprocess.run([sys.executable, str(CLI), *args], cwd=repo, capture_output=True, text=True, env=run_env)
 
 
 # ---------------------------------------------------------------- parsing
@@ -201,6 +202,123 @@ def test_stop_gate_gives_up_after_three(repo):
 def test_no_gate_flag(repo):
     cli(repo, "start", "core-01", "--no-gate")
     assert hook("stop", {"cwd": str(repo)}) is None
+
+
+def test_start_session_flag_and_env(repo):
+    assert cli(repo, "start", "core-01", "--session", "sess-cli").returncode == 0
+    assert fc.read_marker(repo)["session"] == "sess-cli"
+    fc.clear_marker(repo)
+    assert cli(repo, "start", "core-01", env={"FRIDAY_SESSION_ID": "sess-env"}).returncode == 0
+    assert fc.read_marker(repo)["session"] == "sess-env"
+    fc.clear_marker(repo)
+    assert cli(repo, "start", "core-01", "--session", "sess-flag",
+               env={"FRIDAY_SESSION_ID": "sess-env"}).returncode == 0
+    assert fc.read_marker(repo)["session"] == "sess-flag"
+
+
+def test_posttool_stamps_session_on_friday_start(repo, tmp_path):
+    assert cli(repo, "start", "core-01").returncode == 0
+    assert "session" not in fc.read_marker(repo)
+
+    # Claude PostToolUse on `friday start` stamps session_id onto active marker
+    hook("posttool", {"tool_name": "Bash", "tool_input": {"command": "friday start core-01"},
+                      "cwd": str(repo), "session_id": "owner-1"})
+    assert fc.read_marker(repo)["session"] == "owner-1"
+
+    # Does not overwrite an already-stamped session
+    hook("posttool", {"tool_name": "Bash", "tool_input": {"command": "friday start core-01"},
+                      "cwd": str(repo), "session_id": "other-2"})
+    assert fc.read_marker(repo)["session"] == "owner-1"
+
+    # Resolves `cd <dir> && friday start ...` from another working directory
+    m = fc.read_marker(repo)
+    m.pop("session", None)
+    fc.write_marker(repo, m)
+    hook("posttool", {"tool_name": "Bash", "tool_input": {"command": f"cd {repo} && friday start core-01"},
+                      "cwd": str(tmp_path), "session_id": "owner-cd"})
+    assert fc.read_marker(repo)["session"] == "owner-cd"
+
+    # Does not stamp if directive id in command does not match active marker
+    m = fc.read_marker(repo)
+    m.pop("session", None)
+    fc.write_marker(repo, m)
+    hook("posttool", {"tool_name": "Bash", "tool_input": {"command": "friday start other-99"},
+                      "cwd": str(repo), "session_id": "wrong-id"})
+    assert "session" not in fc.read_marker(repo)
+
+
+def test_stop_gate_session_scoping_and_bystander(repo):
+    p = repo / "docs/directives/core-01.md"
+    p.write_text(p.read_text().replace("Verify: test -f ok.txt", "Verify: touch verify-ran.txt && test -f ok.txt"))
+    assert cli(repo, "start", "core-01", "--session", "owner-1").returncode == 0
+    git_dir = fc.git_dir(repo)
+    owner_counter = git_dir / "friday-stop-blocks-owner-1"
+
+    # Owner attempt 1 -> blocked, Verify ran, owner counter incremented
+    r = hook("stop", {"cwd": str(repo), "session_id": "owner-1"})
+    assert r["decision"] == "block" and "attempt 1/3" in r["reason"]
+    assert (repo / "verify-ran.txt").exists()
+    assert owner_counter.read_text() == "1"
+    (repo / "verify-ran.txt").unlink()
+
+    # Bystander sessions (named and anonymous) -> allowed immediately, Verify not run, counter untouched
+    assert hook("stop", {"cwd": str(repo), "session_id": "bystander-2"}) is None
+    assert hook("stop", {"cwd": str(repo)}) is None
+    assert not (repo / "verify-ran.txt").exists()
+    assert owner_counter.read_text() == "1"
+    assert not (git_dir / "friday-stop-blocks-bystander-2").exists()
+    assert not (git_dir / "friday-stop-blocks").exists()
+
+    # Owner attempts 2 and 3 still blocked; 4th gives up
+    assert hook("stop", {"cwd": str(repo), "session_id": "owner-1"})["decision"] == "block"
+    assert hook("stop", {"cwd": str(repo), "session_id": "owner-1"})["decision"] == "block"
+    assert "systemMessage" in hook("stop", {"cwd": str(repo), "session_id": "owner-1"})
+
+
+def test_stop_gate_per_session_counter_isolation_and_finish_cleanup(repo):
+    # No session on marker -> backwards-compatible gating with per-session counters
+    assert cli(repo, "start", "core-01").returncode == 0
+    assert "session" not in fc.read_marker(repo)
+    git_dir = fc.git_dir(repo)
+
+    for _ in range(3):
+        assert hook("stop", {"cwd": str(repo), "session_id": "s/a:1"})["decision"] == "block"
+    assert (git_dir / "friday-stop-blocks-s_a_1").read_text() == "3"
+    assert "systemMessage" in hook("stop", {"cwd": str(repo), "session_id": "s/a:1"})
+    assert not (git_dir / "friday-stop-blocks-s_a_1").exists()
+
+    # Different session has an isolated counter starting at attempt 1/3
+    r = hook("stop", {"cwd": str(repo), "session_id": "s2"})
+    assert r["decision"] == "block" and "attempt 1/3" in r["reason"]
+    assert (git_dir / "friday-stop-blocks-s2").read_text() == "1"
+
+    # Empty session falls back to `friday-stop-blocks`
+    r = hook("stop", {"cwd": str(repo)})
+    assert r["decision"] == "block" and "attempt 1/3" in r["reason"]
+    assert (git_dir / "friday-stop-blocks").read_text() == "1"
+
+    # `friday finish` clears the marker and all stop-block counter files
+    (repo / "ok.txt").write_text("ok")
+    assert cli(repo, "finish", "core-01").returncode == 0
+    assert fc.read_marker(repo) is None
+    assert list(git_dir.glob("friday-stop-blocks*")) == []
+
+
+def test_stop_gate_env_opt_out(repo):
+    p = repo / "docs/directives/core-01.md"
+    p.write_text(p.read_text().replace("Verify: test -f ok.txt", "Verify: touch verify-ran.txt && false"))
+    assert cli(repo, "start", "core-01", "--session", "owner-1").returncode == 0
+    git_dir = fc.git_dir(repo)
+
+    for val in ("0", "false", "no", "FALSE"):
+        assert hook("stop", {"cwd": str(repo), "session_id": "owner-1"},
+                    env={"FRIDAY_STOP_GATE": val}) is None
+    assert not (repo / "verify-ran.txt").exists()
+    assert list(git_dir.glob("friday-stop-blocks*")) == []
+
+    # Opt-out not set (or truthy) -> still gates owner
+    r = hook("stop", {"cwd": str(repo), "session_id": "owner-1"}, env={"FRIDAY_STOP_GATE": "1"})
+    assert r["decision"] == "block"
 
 
 # ---------------------------------------------------------------- CLI
