@@ -3,7 +3,7 @@ import re
 from pathlib import Path
 
 SRC = (Path(__file__).resolve().parent.parent / "workflows" / "execute.js").read_text()
-CMD = re.compile(r"friday (parse|start|finish|land)\b")
+CMD = re.compile(r"friday (parse|start|finish|land|commits)\b")
 
 
 def _template_at(i):
@@ -29,10 +29,16 @@ def _template_at(i):
 
 
 def _agent_prompts():
-    """Template literals passed as the prompt (first argument) of agent(...)."""
+    """Template literals passed as the prompt (first argument) of agent(...) or runReviewRound(...)."""
     out = []
-    for m in re.finditer(r"\bagent\(\s*`", SRC):
-        out.append(_template_at(m.end() - 1)[0])
+    for m in re.finditer(r"\b(?:agent|runReviewRound)\(\s*(?:(`)|([A-Za-z_]\w*))", SRC):
+        if m.group(1):
+            out.append(_template_at(m.start(1))[0])
+        else:
+            name = m.group(2)
+            decl = re.search(rf"\bconst\s+{re.escape(name)}\s*=\s*`", SRC)
+            if decl:
+                out.append(_template_at(decl.end() - 1)[0])
     return out
 
 
